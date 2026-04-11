@@ -1,0 +1,37 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+  --ga-bg: #08111f;
+  --ga-panel: rgba(15, 23, 42, 0.78);
+  --ga-border: rgba(148, 163, 184, 0.16);
+  --ga-text: #e5eefb;
+  --ga-subtle: #94a3b8;
+  --ga-accent: #3b82f6;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: "Space Grotesk", "IBM Plex Sans", "Segoe UI", sans-serif;
+  color: var(--ga-text);
+  background:
+    radial-gradient(circle at top left, rgba(59, 130, 246, 0.2), transparent 26%),
+    radial-gradient(circle at top right, rgba(249, 115, 22, 0.18), transparent 22%),
+    linear-gradient(180deg, #050b14 0%, #0a1324 45%, #07101e 100%);
+}
+
+#root {
+  min-height: 100vh;
+}
+
+.panel {
+  @apply rounded-3xl border border-white/10 bg-slate-900/70 backdrop-blur-xl;
+  box-shadow: 0 20px 80px rgba(15, 23, 42, 0.18);
+}
+
+.focus-ring {
+  @apply focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900;
+}

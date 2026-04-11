@@ -1,0 +1,7 @@
+.light {
+  --ga-bg: #f3f7fb;
+  --ga-panel: rgba(255, 255, 255, 0.88);
+  --ga-border: rgba(15, 23, 42, 0.12);
+  --ga-text: #0f172a;
+  --ga-subtle: #475569;
+}
