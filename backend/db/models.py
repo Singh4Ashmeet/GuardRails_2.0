@@ -4,8 +4,24 @@ GuardAxis ORM models for all database tables.
 import uuid
 from datetime import datetime, timezone
 from sqlalchemy import (
-    Boolean, Column, String, Integer, Float, Text, DateTime, JSON, ForeignKey, Uuid
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    JSON,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    text,
 )
+from sqlalchemy.orm import relationship
 from backend.db.database import Base
 
 
@@ -19,11 +35,110 @@ def uuid_str() -> str:
     return uuid.uuid4().hex
 
 
+class Organization(Base):
+    __tablename__ = "organizations"
+
+    id = Column(String(64), primary_key=True, default=uuid_str)
+    slug = Column(String(64), unique=True, index=True, nullable=False)
+    name = Column(String(255), nullable=False)
+    status = Column(String(32), nullable=False, default="active")
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+    applications = relationship("Application", back_populates="organization", cascade="all, delete-orphan")
+    memberships = relationship("OrganizationMembership", back_populates="organization", cascade="all, delete-orphan")
+
+
+class Application(Base):
+    __tablename__ = "applications"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "id", name="uq_applications_tenant_id"),
+        UniqueConstraint("tenant_id", "slug", name="uq_applications_tenant_slug"),
+    )
+
+    id = Column(String(64), primary_key=True, default=uuid_str)
+    tenant_id = Column(String(64), ForeignKey("organizations.id"), nullable=False, index=True)
+    name = Column(String(255), nullable=False)
+    slug = Column(String(64), nullable=False)
+    status = Column(String(32), nullable=False, default="active")
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+    organization = relationship("Organization", back_populates="applications")
+    api_keys = relationship("ApplicationApiKey", back_populates="application", cascade="all, delete-orphan")
+
+
+class ApplicationApiKey(Base):
+    __tablename__ = "application_api_keys"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "application_id"],
+            ["applications.tenant_id", "applications.id"],
+            name="fk_app_api_keys_tenant_app",
+        ),
+        UniqueConstraint(
+            "tenant_id",
+            "application_id",
+            "name",
+            name="uq_app_api_keys_tenant_app_name",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True, default=uuid_str)
+    tenant_id = Column(String(64), ForeignKey("organizations.id"), nullable=False, index=True)
+    application_id = Column(String(64), nullable=False, index=True)
+    name = Column(String(128), nullable=False)
+    key_prefix = Column(String(16), nullable=False)
+    key_hash = Column(String(64), unique=True, nullable=False, index=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    expires_at = Column(DateTime(timezone=True), nullable=True)
+    last_used_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+
+    application = relationship(
+        "Application",
+        back_populates="api_keys",
+        foreign_keys=[tenant_id, application_id],
+    )
+
+
+class OrganizationMembership(Base):
+    __tablename__ = "organization_memberships"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "analyst_id",
+            name="uq_org_memberships_tenant_analyst",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True, default=uuid_str)
+    tenant_id = Column(String(64), ForeignKey("organizations.id"), nullable=False, index=True)
+    analyst_id = Column(String(64), ForeignKey("analysts.id"), nullable=False, index=True)
+    status = Column(String(32), nullable=False, default="active")
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+    organization = relationship("Organization", back_populates="memberships")
+    analyst = relationship("AnalystUser", back_populates="memberships")
+
+
 class Conversation(Base):
     __tablename__ = "conversations"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "conv_id", name="uq_conversations_tenant_conv"),
+        ForeignKeyConstraint(
+            ["tenant_id", "application_id"],
+            ["applications.tenant_id", "applications.id"],
+            name="fk_conversations_tenant_app",
+        ),
+    )
 
     id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    conv_id = Column(String(64), unique=True, index=True, nullable=False)
+    tenant_id = Column(String(64), ForeignKey("organizations.id"), nullable=False, index=True)
+    application_id = Column(String(64), nullable=False, index=True)
+    conv_id = Column(String(64), index=True, nullable=False)
     user_id = Column(String(64), nullable=False)
     platform = Column(String(32), nullable=False, default="generic")
     created_at = Column(DateTime(timezone=True), default=utcnow)
@@ -32,14 +147,17 @@ class Conversation(Base):
 
 class Message(Base):
     __tablename__ = "messages"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "conv_id"],
+            ["conversations.tenant_id", "conversations.conv_id"],
+            name="fk_messages_tenant_conv",
+        ),
+    )
 
     id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    conv_id = Column(
-        String(64),
-        ForeignKey("conversations.conv_id"),
-        index=True,
-        nullable=False,
-    )
+    tenant_id = Column(String(64), ForeignKey("organizations.id"), nullable=False, index=True)
+    conv_id = Column(String(64), index=True, nullable=False)
     turn = Column(Integer, nullable=False)
     role = Column(String(16), nullable=False)  # "user" or "bot"
     content = Column(Text, nullable=False)
@@ -48,9 +166,19 @@ class Message(Base):
 
 class AuditLog(Base):
     __tablename__ = "audit_log"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "audit_id", name="uq_audit_log_tenant_audit"),
+        ForeignKeyConstraint(
+            ["tenant_id", "application_id"],
+            ["applications.tenant_id", "applications.id"],
+            name="fk_audit_log_tenant_app",
+        ),
+    )
 
     id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    audit_id = Column(String(64), unique=True, index=True, nullable=False)
+    tenant_id = Column(String(64), ForeignKey("organizations.id"), nullable=False, index=True)
+    application_id = Column(String(64), nullable=False, index=True)
+    audit_id = Column(String(64), index=True, nullable=False)
     conv_id = Column(String(64), index=True, nullable=False)
     turn = Column(Integer, nullable=False, default=0)
     verdict = Column(String(16), nullable=False)
@@ -73,6 +201,7 @@ class AnalystAction(Base):
     __tablename__ = "analyst_actions"
 
     id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    tenant_id = Column(String(64), ForeignKey("organizations.id"), nullable=False, index=True)
     audit_id = Column(String(64), index=True, nullable=False)
     analyst_id = Column(String(64), nullable=False)
     action = Column(String(32), nullable=False)  # CONFIRM_BLOCK, OVERRIDE_ALLOW, MONITOR
@@ -89,17 +218,36 @@ class AnalystUser(Base):
     id = Column(String(64), primary_key=True, default=uuid_str)
     email = Column(String(255), unique=True, index=True, nullable=False)
     display_name = Column(String(128), nullable=False)
+    password_hash = Column(String(255), nullable=True)
+    password_updated_at = Column(DateTime(timezone=True), nullable=True)
     team = Column(String(64), nullable=False, default="guardaxis")
     status = Column(String(32), nullable=False, default="active")
     is_active = Column(Boolean, nullable=False, default=True)
+    is_platform_admin = Column(Boolean, nullable=False, default=False)
     created_at = Column(DateTime(timezone=True), default=utcnow)
     last_login_at = Column(DateTime(timezone=True), nullable=True)
+
+    memberships = relationship("OrganizationMembership", back_populates="analyst", cascade="all, delete-orphan")
 
 
 class UserRole(Base):
     __tablename__ = "user_roles"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_id",
+            "analyst_id",
+            "role_name",
+            name="uq_user_roles_tenant_analyst_role",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "analyst_id"],
+            ["organization_memberships.tenant_id", "organization_memberships.analyst_id"],
+            name="fk_user_roles_tenant_membership",
+        ),
+    )
 
     id = Column(String(64), primary_key=True, default=uuid_str)
+    tenant_id = Column(String(64), ForeignKey("organizations.id"), nullable=False, index=True)
     analyst_id = Column(String(64), ForeignKey("analysts.id"), nullable=False, index=True)
     role_name = Column(String(50), nullable=False)
     created_at = Column(DateTime(timezone=True), default=utcnow)
@@ -107,14 +255,17 @@ class UserRole(Base):
 
 class ConversationAssignment(Base):
     __tablename__ = "conversation_assignments"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "conv_id"],
+            ["conversations.tenant_id", "conversations.conv_id"],
+            name="fk_assignments_tenant_conv",
+        ),
+    )
 
     id = Column(String(64), primary_key=True, default=uuid_str)
-    conv_id = Column(
-        String(64),
-        ForeignKey("conversations.conv_id"),
-        nullable=False,
-        index=True,
-    )
+    tenant_id = Column(String(64), ForeignKey("organizations.id"), nullable=False, index=True)
+    conv_id = Column(String(64), nullable=False, index=True)
     audit_id = Column(String(64), nullable=False, index=True)
     assigned_to = Column(String(64), ForeignKey("analysts.id"), nullable=True, index=True)
     assigned_at = Column(DateTime(timezone=True), default=utcnow)
@@ -133,6 +284,7 @@ class AnalystSession(Base):
     __tablename__ = "analyst_sessions"
 
     id = Column(String(64), primary_key=True, default=uuid_str)
+    tenant_id = Column(String(64), ForeignKey("organizations.id"), nullable=False, index=True)
     analyst_id = Column(String(64), ForeignKey("analysts.id"), nullable=False, index=True)
     session_token = Column(String(255), unique=True, index=True, nullable=False)
     ip_address = Column(String(64), nullable=True)
@@ -145,8 +297,42 @@ class AnalystSession(Base):
 
 class AuditEvent(Base):
     __tablename__ = "audit_events"
+    __table_args__ = (
+        CheckConstraint(
+            "audit_scope IN ('tenant', 'platform')",
+            name="ck_audit_events_scope",
+        ),
+        CheckConstraint(
+            "(audit_scope = 'tenant' AND tenant_id IS NOT NULL) OR "
+            "(audit_scope = 'platform' AND tenant_id IS NULL)",
+            name="ck_audit_events_scope_tenant",
+        ),
+        CheckConstraint(
+            "chain_version >= 1",
+            name="ck_audit_events_chain_version",
+        ),
+        Index(
+            "uq_audit_events_tenant_chain_seq",
+            "tenant_id",
+            "chain_seq",
+            unique=True,
+            postgresql_where=text("audit_scope = 'tenant' AND chain_seq IS NOT NULL"),
+            sqlite_where=text("audit_scope = 'tenant' AND chain_seq IS NOT NULL"),
+        ),
+        Index(
+            "uq_audit_events_platform_chain_seq",
+            "chain_seq",
+            unique=True,
+            postgresql_where=text("audit_scope = 'platform' AND chain_seq IS NOT NULL"),
+            sqlite_where=text("audit_scope = 'platform' AND chain_seq IS NOT NULL"),
+        ),
+    )
 
     id = Column(String(64), primary_key=True, default=uuid_str)
+    audit_scope = Column(String(16), nullable=False, default="tenant", index=True)
+    chain_version = Column(Integer, nullable=False, default=1)
+    chain_seq = Column(BigInteger, nullable=True)
+    tenant_id = Column(String(64), ForeignKey("organizations.id"), nullable=True, index=True)
     event_type = Column(String(100), nullable=False, index=True)
     analyst_id = Column(String(64), ForeignKey("analysts.id"), nullable=True, index=True)
     conversation_id = Column(String(64), nullable=True, index=True)
@@ -154,3 +340,178 @@ class AuditEvent(Base):
     prev_hash = Column(String(64), nullable=False, default=lambda: "0" * 64)
     content_hash = Column(String(64), nullable=False, default=lambda: "0" * 64)
     created_at = Column(DateTime(timezone=True), default=utcnow)
+
+
+class SIEMOutbox(Base):
+    __tablename__ = "siem_outbox"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "application_id"],
+            ["applications.tenant_id", "applications.id"],
+            name="fk_siem_outbox_tenant_app",
+        ),
+        Index(
+            "ix_siem_outbox_tenant_status_next",
+            "tenant_id",
+            "status",
+            "next_attempt_at",
+            "created_at",
+        ),
+        Index(
+            "ix_siem_outbox_lease",
+            "tenant_id",
+            "status",
+            "lease_expires_at",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True, default=uuid_str)
+    event_id = Column(String(64), unique=True, nullable=False, index=True, default=uuid_str)
+    tenant_id = Column(String(64), ForeignKey("organizations.id"), nullable=False, index=True)
+    application_id = Column(String(64), nullable=True, index=True)
+    event_type = Column(String(64), nullable=False, index=True)
+    conversation_id = Column(String(64), nullable=True, index=True)
+    payload = Column(JSON, nullable=False)
+    status = Column(String(32), nullable=False, default="pending", index=True)
+    attempt_count = Column(Integer, nullable=False, default=0)
+    max_attempts = Column(Integer, nullable=False, default=5)
+    next_attempt_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
+    lease_owner = Column(String(128), nullable=True)
+    lease_expires_at = Column(DateTime(timezone=True), nullable=True, index=True)
+    delivered_at = Column(DateTime(timezone=True), nullable=True)
+    last_error = Column(String(500), nullable=True)
+    delivery_metadata = Column(JSON, nullable=False, default=dict)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, index=True)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+
+class OpenBaoCluster(Base):
+    __tablename__ = "openbao_clusters"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('active', 'draining', 'retired')",
+            name="ck_openbao_clusters_status",
+        ),
+    )
+
+    id = Column(String(64), primary_key=True, default=uuid_str)
+    cluster_key = Column(String(64), unique=True, nullable=False, index=True)
+    environment = Column(String(64), nullable=False, index=True)
+    openbao_cluster_id = Column(String(64), unique=True, nullable=False)
+    approle_mount_accessor = Column(String(64), nullable=False)
+    transit_mount = Column(String(64), nullable=False, default="transit")
+    status = Column(String(32), nullable=False, default="active")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+    bindings = relationship("TenantOpenBaoBinding", back_populates="cluster")
+
+
+class TenantOpenBaoBinding(Base):
+    __tablename__ = "tenant_openbao_bindings"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'active', 'suspended', 'rotating', 'cleanup_pending', 'cleanup_verified', 'deprovisioned')",
+            name="ck_tenant_openbao_bindings_status",
+        ),
+        Index(
+            "uq_tenant_openbao_binding_live",
+            "tenant_id",
+            "cluster_id",
+            unique=True,
+            postgresql_where=text("status IN ('pending', 'active', 'suspended')"),
+            sqlite_where=text("status IN ('pending', 'active', 'suspended')"),
+        ),
+        Index(
+            "uq_tenant_openbao_binding_rotating",
+            "tenant_id",
+            "cluster_id",
+            unique=True,
+            postgresql_where=text("status = 'rotating'"),
+            sqlite_where=text("status = 'rotating'"),
+        ),
+        Index(
+            "uq_openbao_binding_entity",
+            "cluster_id",
+            "openbao_entity_id",
+            unique=True,
+            postgresql_where=text("status <> 'deprovisioned'"),
+            sqlite_where=text("status <> 'deprovisioned'"),
+        ),
+        Index(
+            "uq_openbao_binding_approle_role_id",
+            "cluster_id",
+            "approle_role_id",
+            unique=True,
+            postgresql_where=text("status <> 'deprovisioned'"),
+            sqlite_where=text("status <> 'deprovisioned'"),
+        ),
+        Index(
+            "uq_openbao_binding_approle_name",
+            "cluster_id",
+            "approle_name",
+            unique=True,
+            postgresql_where=text("status <> 'deprovisioned'"),
+            sqlite_where=text("status <> 'deprovisioned'"),
+        ),
+    )
+
+    id = Column(String(64), primary_key=True, default=uuid_str)
+    tenant_id = Column(
+        String(64),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    cluster_id = Column(
+        String(64),
+        ForeignKey("openbao_clusters.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    openbao_entity_id = Column(String(64), nullable=False)
+    approle_name = Column(String(128), nullable=False)
+    approle_role_id = Column(String(64), nullable=False)
+    transit_key_name = Column(String(192), nullable=False)
+    status = Column(String(32), nullable=False, default="pending", index=True)
+    migrated_from_binding_id = Column(
+        String(64),
+        ForeignKey("tenant_openbao_bindings.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    cleanup_error = Column(String(500), nullable=True)
+    provisioned_by_analyst_id = Column(
+        String(64),
+        ForeignKey("analysts.id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    verified_at = Column(DateTime(timezone=True), nullable=True)
+    cleanup_verified_at = Column(DateTime(timezone=True), nullable=True)
+    deprovisioned_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+    cluster = relationship("OpenBaoCluster", back_populates="bindings")
+
+
+class ControlPlaneAuthorization(Base):
+    __tablename__ = "control_plane_authorizations"
+
+    id = Column(String(64), primary_key=True, default=uuid_str)
+    analyst_id = Column(
+        String(64),
+        ForeignKey("analysts.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    operation_type = Column(String(100), nullable=False)
+    tenant_id = Column(
+        String(64),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
+    nonce_hash = Column(String(64), unique=True, nullable=False, index=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    used_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)

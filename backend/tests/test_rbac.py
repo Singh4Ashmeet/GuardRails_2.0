@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from backend.db.database import get_db
-from backend.routers import auth as auth_router
+from backend.security.passwords import hash_password
 from backend.services import redis_manager as redis_module
 
 
@@ -76,7 +76,8 @@ def override_db(session):
     return _override
 
 
-def test_auth_login_bootstraps_operator_session(monkeypatch, client):
+def test_auth_login_authenticates_provisioned_operator(monkeypatch, client):
+    fake_org = type("Org", (), {"id": "org_1", "slug": "demo-org", "status": "active"})()
     fake_user = type(
         "Analyst",
         (),
@@ -84,31 +85,32 @@ def test_auth_login_bootstraps_operator_session(monkeypatch, client):
             "id": "analyst_1",
             "email": "analyst@example.com",
             "display_name": "Analyst One",
+            "password_hash": hash_password("StrongPass123!"),
+            "is_active": True,
+            "status": "active",
             "last_login_at": datetime.now(timezone.utc),
         },
     )()
-    session = FakeSession(execute_results=[["ANALYST"]])
+    fake_membership = type("Mem", (), {"id": "mem_1", "tenant_id": "org_1", "analyst_id": "analyst_1", "is_active": True, "status": "active"})()
+    session = FakeSession(execute_results=[fake_org, fake_user, fake_membership, ["ANALYST"]])
     client.app.dependency_overrides[get_db] = override_db(session)
-
-    async def fake_ensure_operator(db, email, display_name, requested_role):
-        return fake_user
 
     async def fake_create_session(**kwargs):
         return "sess_day3"
 
-    monkeypatch.setattr(auth_router, "_ensure_operator", fake_ensure_operator)
     monkeypatch.setattr(redis_module.redis_manager, "create_session", fake_create_session)
 
     response = client.post(
         "/auth/login",
-        json={"email": "analyst@example.com", "display_name": "Analyst One"},
-        headers={"x-api-key": "test-api-key"},
+        json={"organization_slug": "demo-org", "email": "analyst@example.com", "password": "StrongPass123!"},
     )
     body = response.json()
 
     assert response.status_code == 200
     assert body["session_token"] == "sess_day3"
     assert body["roles"] == ["ANALYST"]
+    assert body["principal_type"] == "human"
+    assert "password_hash" not in body
 
 
 def test_invalid_session_blocks_analyst_queue(monkeypatch, client):
@@ -130,11 +132,13 @@ def test_admin_route_requires_admin_role(monkeypatch, client):
         (),
         {"id": "analyst_2", "email": "analyst2@example.com", "is_active": True},
     )()
-    session = FakeSession(execute_results=[analyst, ["ANALYST"]])
+    fake_org = type("Org", (), {"id": "org_1", "slug": "demo-org", "status": "active"})()
+    fake_membership = type("Mem", (), {"id": "mem_2", "tenant_id": "org_1", "analyst_id": "analyst_2", "is_active": True, "status": "active"})()
+    session = FakeSession(execute_results=[analyst, fake_org, fake_membership, ["ANALYST"]])
     client.app.dependency_overrides[get_db] = override_db(session)
 
     async def fake_validate_session(token):
-        return {"analyst_id": "analyst_2", "email": "analyst2@example.com"}
+        return {"analyst_id": "analyst_2", "tenant_id": "org_1", "email": "analyst2@example.com"}
 
     monkeypatch.setattr(redis_module.redis_manager, "validate_session", fake_validate_session)
 

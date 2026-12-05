@@ -62,12 +62,16 @@ def _build_analysis_context(verdict_result: Any) -> dict[str, Any]:
     }
 
 
-async def write_audit_entry(session: AsyncSession, verdict_result: Any, request_data: Any) -> str:
+async def write_audit_entry(
+    session: AsyncSession,
+    verdict_result: Any,
+    request_data: Any,
+    *,
+    tenant_id: str | None = None,
+    application_id: str | None = None,
+) -> str:
     """
-    Write an audit log entry and preserve the tamper-evident chain.
-
-    The audit path stays fail-soft because blocking the caller on logging would
-    weaken the product during outages.
+    Write an audit log entry and preserve the tamper-evident chain within the caller's transaction.
     """
     audit_id = _generate_audit_id()
 
@@ -78,6 +82,8 @@ async def write_audit_entry(session: AsyncSession, verdict_result: Any, request_
             .order_by(AuditLog.created_at.desc())
             .limit(1)
         )
+        if tenant_id:
+            stmt = stmt.where(AuditLog.tenant_id == tenant_id)
         result = await session.execute(stmt)
         previous_hash = result.scalar_one_or_none() or ("0" * 64)
 
@@ -89,6 +95,8 @@ async def write_audit_entry(session: AsyncSession, verdict_result: Any, request_
         )
 
         entry = AuditLog(
+            tenant_id=tenant_id,
+            application_id=application_id,
             audit_id=audit_id,
             conv_id=request_data.conv_id,
             turn=len(request_data.history) + 1,
@@ -105,7 +113,7 @@ async def write_audit_entry(session: AsyncSession, verdict_result: Any, request_
             analysis_context=_build_analysis_context(verdict_result),
         )
         session.add(entry)
-        await session.commit()
+        await session.flush()
 
     try:
         await asyncio.wait_for(_persist(), timeout=AUDIT_WRITE_TIMEOUT_SECONDS)
@@ -118,10 +126,7 @@ async def write_audit_entry(session: AsyncSession, verdict_result: Any, request_
             audit_id=audit_id,
             timeout_ms=int(AUDIT_WRITE_TIMEOUT_SECONDS * 1000),
         )
-        try:
-            await session.rollback()
-        except Exception:
-            logger.debug("Audit rollback after timeout failed.", exc_info=True)
+        raise
     except Exception as exc:
         runtime_metrics.increment("audit_failures")
         log_event(
@@ -131,10 +136,7 @@ async def write_audit_entry(session: AsyncSession, verdict_result: Any, request_
             audit_id=audit_id,
             error=type(exc).__name__,
         )
-        try:
-            await session.rollback()
-        except Exception:
-            logger.debug("Audit rollback after failure failed.", exc_info=True)
+        raise
 
     log_event(
         logger,
@@ -147,13 +149,20 @@ async def write_audit_entry(session: AsyncSession, verdict_result: Any, request_
     return audit_id
 
 
-async def get_audit_trail(session: AsyncSession, conv_id: str) -> list[dict[str, Any]]:
+async def get_audit_trail(
+    session: AsyncSession,
+    conv_id: str,
+    *,
+    tenant_id: str | None = None,
+) -> list[dict[str, Any]]:
     """Return the full audit trail for a conversation."""
     stmt = (
         select(AuditLog)
         .where(AuditLog.conv_id == conv_id)
         .order_by(AuditLog.created_at.asc())
     )
+    if tenant_id:
+        stmt = stmt.where(AuditLog.tenant_id == tenant_id)
     result = await session.execute(stmt)
     rows = result.scalars().all()
 

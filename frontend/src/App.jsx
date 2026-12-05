@@ -23,9 +23,9 @@ const ComplianceExport = lazy(() => import("./components/ComplianceExport"));
 const MetricsDashboard = lazy(() => import("./components/MetricsDashboard"));
 
 function LoginCard({ onLogin, loading, error }) {
-  const [email, setEmail] = useState("admin@guardaxis.local");
-  const [password, setPassword] = useState("demo123");
-  const [name, setName] = useState("GuardAxis Admin");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [name, setName] = useState("");
 
   return (
     <main className="flex min-h-screen items-center justify-center px-6">

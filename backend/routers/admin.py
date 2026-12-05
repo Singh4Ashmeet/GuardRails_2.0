@@ -3,43 +3,164 @@ Admin and compliance endpoints for Day 3 operations.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import csv
 import io
+import re
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import yaml
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, Field
-from sqlalchemy import select
+from pydantic import BaseModel, Field, ValidationError, model_validator
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.cache import analysis_cache
 from backend.core.logging_utils import log_event
-from backend.db.database import get_db
-from backend.db.models import AnalystUser, AuditLog, Message, UserRole
+from backend.db.database import get_db, get_tenant_db
+from backend.db.models import (
+    AnalystUser,
+    AuditLog,
+    Message,
+    OrganizationMembership,
+    SIEMOutbox,
+    UserRole,
+)
 from backend.middleware.auth import require_operator_identity
-from backend.middleware.rbac import RoleContext, require_any_role
+from backend.middleware.rbac import RoleContext, require_any_role, validate_role, validate_roles
+from backend.security.passwords import hash_password
 from backend.services.compliance_export import compliance_exporter
 from backend.services.circuit_breaker import llm_circuit_breaker
 from backend.services.metric_collector import metric_collector
-from backend.services.redis_manager import redis_manager
+from backend.services.redis_manager import SessionStoreUnavailableError, redis_manager
+from backend.services.siem_forwarder import siem_forwarder
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
+_ADMIN_ADVISORY_LOCK_KEY = 72839104
+_SQLITE_ADMIN_MUTATION_LOCK = asyncio.Lock()
+
+
+@asynccontextmanager
+async def _serialize_admin_mutation(db: AsyncSession):
+    """
+    Serialize admin-removal/deactivation operations across concurrent requests.
+
+    - PostgreSQL: transaction-scoped advisory lock (`pg_advisory_xact_lock`)
+      serializes across all processes and workers without row-lock gaps.
+    - SQLite: process-local asyncio lock serializes concurrent async mutations
+      against the file database before reading the active ADMIN count.
+    """
+    bind = db.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else ""
+    if dialect_name == "postgresql":
+        await db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _ADMIN_ADVISORY_LOCK_KEY})
+        yield
+        return
+    if dialect_name == "sqlite":
+        async with _SQLITE_ADMIN_MUTATION_LOCK:
+            yield
+        return
+    yield
+
+
+async def _count_active_admins(db: AsyncSession, *, tenant_id: str | None = None) -> int:
+    stmt = (
+        select(func.count(func.distinct(AnalystUser.id)))
+        .select_from(AnalystUser)
+        .join(UserRole, UserRole.analyst_id == AnalystUser.id)
+        .where(AnalystUser.is_active.is_(True))
+        .where(AnalystUser.status == "active")
+        .where(UserRole.role_name == "ADMIN")
+    )
+    if tenant_id:
+        stmt = (
+            stmt.join(
+                OrganizationMembership,
+                OrganizationMembership.analyst_id == AnalystUser.id,
+            )
+            .where(OrganizationMembership.tenant_id == tenant_id)
+            .where(OrganizationMembership.is_active.is_(True))
+            .where(OrganizationMembership.status == "active")
+            .where(UserRole.tenant_id == tenant_id)
+        )
+    return int((await db.execute(stmt)).scalar_one() or 0)
+
+
+async def _is_active_admin(
+    db: AsyncSession,
+    analyst: AnalystUser,
+    *,
+    tenant_id: str | None = None,
+) -> bool:
+    """
+    Return True iff ``analyst`` can currently act as an ADMIN in ``tenant_id``.
+
+    Authentication requires active global ``AnalystUser``, active
+    ``OrganizationMembership`` in ``tenant_id``, and tenant-scoped ``ADMIN`` role.
+    """
+    if not analyst.is_active or getattr(analyst, "status", "active") != "active":
+        return False
+    stmt = (
+        select(UserRole.role_name)
+        .where(UserRole.analyst_id == analyst.id)
+        .where(UserRole.role_name == "ADMIN")
+    )
+    if tenant_id:
+        stmt = stmt.where(UserRole.tenant_id == tenant_id)
+        mem = (
+            await db.execute(
+                select(OrganizationMembership.id)
+                .where(OrganizationMembership.tenant_id == tenant_id)
+                .where(OrganizationMembership.analyst_id == analyst.id)
+                .where(OrganizationMembership.is_active.is_(True))
+                .where(OrganizationMembership.status == "active")
+            )
+        ).scalar_one_or_none()
+        if mem is None:
+            return False
+    return (await db.execute(stmt)).scalar_one_or_none() is not None
+
 
 class AdminUserRequest(BaseModel):
     """Create or update an operator user."""
 
-    email: str = Field(..., max_length=255)
-    display_name: str = Field(..., max_length=128)
+    email: str = Field(..., min_length=3, max_length=255)
+    display_name: str = Field(..., min_length=1, max_length=128)
     role: str = Field(..., max_length=32)
     team: str = Field(default="guardaxis", max_length=64)
     is_active: bool = True
+    password: str | None = Field(default=None, min_length=8, max_length=256)
+
+
+class AdminUserUpdateRequest(BaseModel):
+    """Update an operator user with optional role replacement and password reset."""
+
+    email: str | None = Field(default=None, min_length=3, max_length=255)
+    display_name: str | None = Field(default=None, min_length=1, max_length=128)
+    role: str | None = Field(default=None, max_length=32)
+    roles: list[str] | None = None
+    team: str | None = Field(default=None, max_length=64)
+    is_active: bool | None = None
+    password: str | None = Field(default=None, min_length=8, max_length=256)
+
+    @model_validator(mode="after")
+    def _reject_conflicting_role_fields(self) -> "AdminUserUpdateRequest":
+        if self.role is not None and self.roles is not None:
+            raise ValueError("Specify either 'role' or 'roles', not both.")
+        return self
+
+
+class AdminPasswordResetRequest(BaseModel):
+    """Set or reset an operator's password."""
+
+    password: str = Field(..., min_length=8, max_length=256)
 
 
 class RuleUpdateRequest(BaseModel):
@@ -59,17 +180,66 @@ class ConfigUpdateRequest(BaseModel):
     siem_splunk_hec_url: str | None = Field(default=None, max_length=500)
 
 
+async def _require_tenant_analyst_for_mutation(
+    db: AsyncSession,
+    *,
+    tenant_id: str | None,
+    analyst_id: str,
+    require_active_membership: bool = False,
+) -> tuple[AnalystUser, OrganizationMembership | None]:
+    """
+    Verify target analyst belongs to ``tenant_id`` inside the active transaction.
+
+    Locks the OrganizationMembership row (FOR UPDATE) so concurrent membership
+    revocation cannot race with the mutation. Returns a uniform 404 when the
+    target is missing or outside the actor's organization.
+    """
+    membership: OrganizationMembership | None = None
+    if tenant_id is not None:
+        mem_stmt = (
+            select(OrganizationMembership)
+            .where(OrganizationMembership.tenant_id == tenant_id)
+            .where(OrganizationMembership.analyst_id == analyst_id)
+            .with_for_update()
+        )
+        membership = (await db.execute(mem_stmt)).scalar_one_or_none()
+        if membership is None:
+            raise HTTPException(status_code=404, detail="User not found.")
+        if require_active_membership and (
+            not membership.is_active or membership.status != "active"
+        ):
+            raise HTTPException(status_code=404, detail="User not found.")
+
+    analyst = (
+        await db.execute(select(AnalystUser).where(AnalystUser.id == analyst_id))
+    ).scalar_one_or_none()
+    if analyst is None:
+        raise HTTPException(status_code=404, detail="User not found.")
+    return analyst, membership
+
+
 @router.get("/users")
 async def list_users(
-    db: AsyncSession = Depends(get_db),
-    _: RoleContext = Depends(require_any_role("ADMIN")),
+    actor: RoleContext = Depends(require_any_role("ADMIN")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
-    stmt = select(AnalystUser).order_by(AnalystUser.email.asc())
+    if not actor.tenant_id:
+        raise HTTPException(status_code=403, detail="Tenant context is required.")
+    stmt = (
+        select(AnalystUser)
+        .join(OrganizationMembership, OrganizationMembership.analyst_id == AnalystUser.id)
+        .where(OrganizationMembership.tenant_id == actor.tenant_id)
+        .order_by(AnalystUser.email.asc())
+    )
     result = await db.execute(stmt)
     users = result.scalars().all()
     response: list[dict[str, object]] = []
     for user in users:
-        role_stmt = select(UserRole.role_name).where(UserRole.analyst_id == user.id)
+        role_stmt = (
+            select(UserRole.role_name)
+            .where(UserRole.analyst_id == user.id)
+            .where(UserRole.tenant_id == actor.tenant_id)
+        )
         role_result = await db.execute(role_stmt)
         roles = [str(role).upper() for role in role_result.scalars().all()] or ["ANALYST"]
         response.append(
@@ -90,69 +260,192 @@ async def list_users(
 @router.post("/users")
 async def create_user(
     payload: AdminUserRequest,
-    db: AsyncSession = Depends(get_db),
-    _: RoleContext = Depends(require_any_role("ADMIN")),
+    actor: RoleContext = Depends(require_any_role("ADMIN")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
-    existing_stmt = select(AnalystUser).where(AnalystUser.email == payload.email.strip().lower())
-    existing = (await db.execute(existing_stmt)).scalar_one_or_none()
-    if existing is not None:
-        raise HTTPException(status_code=409, detail="User already exists.")
+    """
+    Reject global identity creation and cross-tenant attachment via tenant-admin HTTP routes.
 
-    analyst = AnalystUser(
-        email=payload.email.strip().lower(),
-        display_name=payload.display_name,
-        team=payload.team,
-        status="active" if payload.is_active else "inactive",
-        is_active=payload.is_active,
+    Global AnalystUser creation and cross-tenant membership provisioning must use
+    the explicit operator provisioning workflow (`backend.security.provisioning`).
+    """
+    if not actor.tenant_id:
+        raise HTTPException(status_code=403, detail="Tenant context is required.")
+    raise HTTPException(
+        status_code=403,
+        detail=(
+            "Tenant administrators cannot create global analyst identities or attach "
+            "external identities; use operator provisioning."
+        ),
     )
-    db.add(analyst)
-    await db.flush()
-    db.add(UserRole(analyst_id=analyst.id, role_name=payload.role.upper()))
-    await db.commit()
-    return {"success": True, "id": analyst.id}
 
 
 @router.patch("/users/{analyst_id}")
 async def update_user(
     analyst_id: str,
-    payload: AdminUserRequest,
-    db: AsyncSession = Depends(get_db),
-    _: RoleContext = Depends(require_any_role("ADMIN")),
+    payload: AdminUserUpdateRequest,
+    actor: RoleContext = Depends(require_any_role("ADMIN")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
-    stmt = select(AnalystUser).where(AnalystUser.id == analyst_id)
-    analyst = (await db.execute(stmt)).scalar_one_or_none()
-    if analyst is None:
-        raise HTTPException(status_code=404, detail="User not found.")
+    if not actor.tenant_id:
+        raise HTTPException(status_code=403, detail="Tenant context is required.")
+    new_roles: list[str] | None = None
+    if payload.roles is not None or payload.role is not None:
+        raw_roles = payload.roles if payload.roles is not None else [payload.role or ""]
+        try:
+            new_roles = validate_roles(raw_roles)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    analyst.email = payload.email.strip().lower()
-    analyst.display_name = payload.display_name
-    analyst.team = payload.team
-    analyst.is_active = payload.is_active
-    analyst.status = "active" if payload.is_active else "inactive"
+    async with _serialize_admin_mutation(db):
+        analyst, membership = await _require_tenant_analyst_for_mutation(
+            db,
+            tenant_id=actor.tenant_id,
+            analyst_id=analyst_id,
+        )
+        if any(
+            field is not None
+            for field in (payload.email, payload.display_name, payload.team, payload.password)
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Tenant administrators cannot modify global analyst identity attributes or credentials.",
+            )
 
-    role_stmt = select(UserRole).where(UserRole.analyst_id == analyst_id)
-    roles = list((await db.execute(role_stmt)).scalars().all())
-    if roles:
-        roles[0].role_name = payload.role.upper()
-    else:
-        db.add(UserRole(analyst_id=analyst_id, role_name=payload.role.upper()))
-    await db.commit()
+        target_is_active_admin = await _is_active_admin(db, analyst, tenant_id=actor.tenant_id)
+        removes_admin_role = new_roles is not None and "ADMIN" not in new_roles
+        deactivating = payload.is_active is False
+        if target_is_active_admin and (removes_admin_role or deactivating):
+            active_admins = await _count_active_admins(db, tenant_id=actor.tenant_id)
+            if active_admins <= 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot remove or deactivate the last active administrator.",
+                )
+
+        if actor.analyst_id == analyst_id:
+            if deactivating:
+                raise HTTPException(status_code=400, detail="Cannot deactivate your own account.")
+            if removes_admin_role:
+                raise HTTPException(status_code=400, detail="Cannot remove your own ADMIN role.")
+
+        deactivated = False
+        if payload.is_active is not None:
+            assert membership is not None
+            if membership.is_active and not payload.is_active:
+                deactivated = True
+            membership.is_active = payload.is_active
+            membership.status = "active" if payload.is_active else "inactive"
+
+        old_roles: list[str] = []
+        if new_roles is not None:
+            existing_role_stmt = (
+                select(UserRole.role_name)
+                .where(UserRole.analyst_id == analyst_id)
+                .where(UserRole.tenant_id == actor.tenant_id)
+            )
+            delete_stmt = (
+                delete(UserRole)
+                .where(UserRole.analyst_id == analyst_id)
+                .where(UserRole.tenant_id == actor.tenant_id)
+            )
+            old_roles = [str(r).upper() for r in (await db.execute(existing_role_stmt)).scalars().all()]
+            await db.execute(delete_stmt)
+            for role_name in new_roles:
+                db.add(UserRole(tenant_id=actor.tenant_id, analyst_id=analyst_id, role_name=role_name))
+
+        try:
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+
+    if deactivated or (new_roles is not None and set(old_roles) - set(new_roles)):
+        try:
+            await redis_manager.revoke_user_tenant_sessions(analyst_id, actor.tenant_id)
+        except SessionStoreUnavailableError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Authentication session store temporarily unavailable.",
+            ) from exc
+
+    if new_roles is not None:
+        log_event(
+            logger,
+            logging.INFO,
+            "admin_user_roles_updated",
+            actor_id=actor.analyst_id,
+            target_id=analyst_id,
+            old_roles=old_roles,
+            new_roles=new_roles,
+        )
+    log_event(
+        logger,
+        logging.INFO,
+        "admin_user_updated",
+        actor_id=actor.analyst_id,
+        target_id=analyst_id,
+        password_changed=False,
+    )
     return {"success": True}
+
+
+@router.post("/users/{analyst_id}/password")
+async def set_user_password(
+    analyst_id: str,
+    payload: AdminPasswordResetRequest,
+    actor: RoleContext = Depends(require_any_role("ADMIN")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    """Reject global credential resets through tenant-admin endpoints."""
+    if not actor.tenant_id:
+        raise HTTPException(status_code=403, detail="Tenant context is required.")
+    async with _serialize_admin_mutation(db):
+        await _require_tenant_analyst_for_mutation(
+            db,
+            tenant_id=actor.tenant_id,
+            analyst_id=analyst_id,
+            require_active_membership=True,
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="Tenant administrators cannot reset global analyst credentials.",
+        )
 
 
 @router.delete("/users/{analyst_id}")
 async def deactivate_user(
     analyst_id: str,
-    db: AsyncSession = Depends(get_db),
-    _: RoleContext = Depends(require_any_role("ADMIN")),
+    actor: RoleContext = Depends(require_any_role("ADMIN")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
-    stmt = select(AnalystUser).where(AnalystUser.id == analyst_id)
-    analyst = (await db.execute(stmt)).scalar_one_or_none()
-    if analyst is None:
-        raise HTTPException(status_code=404, detail="User not found.")
-    analyst.is_active = False
-    analyst.status = "inactive"
-    await db.commit()
+    if not actor.tenant_id:
+        raise HTTPException(status_code=403, detail="Tenant context is required.")
+    async with _serialize_admin_mutation(db):
+        analyst, mem = await _require_tenant_analyst_for_mutation(
+            db,
+            tenant_id=actor.tenant_id,
+            analyst_id=analyst_id,
+        )
+        assert mem is not None
+        if await _is_active_admin(db, analyst, tenant_id=actor.tenant_id):
+            if await _count_active_admins(db, tenant_id=actor.tenant_id) <= 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Cannot remove or deactivate the last active administrator.",
+                )
+        if actor.analyst_id == analyst_id:
+            raise HTTPException(status_code=400, detail="Cannot deactivate your own account.")
+        mem.is_active = False
+        mem.status = "inactive"
+        await db.commit()
+    try:
+        await redis_manager.revoke_user_tenant_sessions(analyst_id, actor.tenant_id)
+    except SessionStoreUnavailableError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Authentication session store temporarily unavailable.",
+        ) from exc
     return {"success": True}
 
 
@@ -214,8 +507,19 @@ async def update_config(
     for source, setting_name in mapping.items():
         value = getattr(payload, source)
         if value is not None:
-            setattr(settings, setting_name, value)
             updates[setting_name] = value
+
+    if updates:
+        candidate_data = settings.model_dump()
+        candidate_data.update(updates)
+        try:
+            type(settings).model_validate(candidate_data)
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        for setting_name, value in updates.items():
+            setattr(settings, setting_name, value)
+
     log_event(
         logger,
         logging.WARNING,
@@ -232,16 +536,89 @@ async def get_rules(_: RoleContext = Depends(require_any_role("ADMIN"))):
     return {"path": str(rules_path), "yaml_text": rules_path.read_text(encoding="utf-8")}
 
 
+_ALLOWED_RULE_VERDICTS = frozenset({"BLOCK", "ESCALATE"})
+_ALLOWED_RULE_MATCH_TYPES = frozenset({"signal", "signal_combo", "regex"})
+_MAX_REGEX_PATTERN_LENGTH = 512
+# Detect unbounded quantifiers (*, +, {m,}) applied to groups containing inner quantifiers or alternations.
+_REDOS_NESTED_QUANTIFIER_RE = re.compile(
+    r"\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,\s*\})(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,\s*\})"
+)
+_REDOS_REPEATED_ALT_RE = re.compile(
+    r"\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,\s*\})"
+)
+
+
+def _validate_regex_safety(pattern: str, rule_id: str) -> None:
+    """Validate regex syntax and reject pathological backtracking patterns."""
+    if len(pattern) > _MAX_REGEX_PATTERN_LENGTH:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Rule '{rule_id}' regex exceeds maximum length ({_MAX_REGEX_PATTERN_LENGTH}).",
+        )
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        raise HTTPException(status_code=422, detail=f"Rule '{rule_id}' has invalid regex: {exc}") from exc
+
+    if _REDOS_NESTED_QUANTIFIER_RE.search(pattern) or _REDOS_REPEATED_ALT_RE.search(pattern):
+        raise HTTPException(
+            status_code=422,
+            detail=f"Rule '{rule_id}' contains a potentially catastrophic backtracking regex pattern.",
+        )
+
+
+def _validate_rules_payload(yaml_text: str) -> list[dict[str, object]]:
+    """Validate rules YAML against the PolicyEngine schema before persisting."""
+    try:
+        parsed = yaml.safe_load(yaml_text)
+    except yaml.YAMLError as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid YAML syntax: {exc}") from exc
+
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("rules"), list) or not parsed["rules"]:
+        raise HTTPException(status_code=422, detail="Rules YAML must contain a non-empty 'rules' list.")
+
+    seen_ids: set[str] = set()
+    validated: list[dict[str, object]] = []
+    for idx, rule in enumerate(parsed["rules"]):
+        if not isinstance(rule, dict):
+            raise HTTPException(status_code=422, detail=f"Rule at index {idx} must be a mapping.")
+        rule_id = rule.get("id")
+        name = rule.get("name")
+        verdict = rule.get("verdict")
+        priority = rule.get("priority")
+        match_type = rule.get("match_type")
+        conditions = rule.get("conditions")
+        if not isinstance(rule_id, str) or not rule_id.strip():
+            raise HTTPException(status_code=422, detail=f"Rule at index {idx} requires a non-empty string 'id'.")
+        if rule_id in seen_ids:
+            raise HTTPException(status_code=422, detail=f"Duplicate rule id: {rule_id}")
+        seen_ids.add(rule_id)
+        if not isinstance(name, str) or not name.strip():
+            raise HTTPException(status_code=422, detail=f"Rule '{rule_id}' requires a non-empty string 'name'.")
+        if verdict not in _ALLOWED_RULE_VERDICTS:
+            raise HTTPException(status_code=422, detail=f"Rule '{rule_id}' has invalid verdict: {verdict!r}")
+        if isinstance(priority, bool) or not isinstance(priority, int) or priority < 1:
+            raise HTTPException(status_code=422, detail=f"Rule '{rule_id}' requires a positive integer 'priority'.")
+        if match_type not in _ALLOWED_RULE_MATCH_TYPES:
+            raise HTTPException(status_code=422, detail=f"Rule '{rule_id}' has invalid match_type: {match_type!r}")
+        if not isinstance(conditions, list) or not conditions or not all(isinstance(c, str) and c.strip() for c in conditions):
+            raise HTTPException(status_code=422, detail=f"Rule '{rule_id}' requires a non-empty string list 'conditions'.")
+        if match_type == "regex":
+            for pattern in conditions:
+                _validate_regex_safety(pattern, rule_id)
+        validated.append(rule)
+    return validated
+
+
 @router.put("/rules")
 async def update_rules(
     payload: RuleUpdateRequest,
-    _: RoleContext = Depends(require_any_role("ADMIN")),
+    actor: RoleContext = Depends(require_any_role("ADMIN")),
 ):
-    parsed = yaml.safe_load(payload.yaml_text)
-    if not isinstance(parsed, dict):
-        raise HTTPException(status_code=400, detail="Rules YAML must contain a mapping.")
+    validated_rules = _validate_rules_payload(payload.yaml_text)
     Path("config/rules.yaml").write_text(payload.yaml_text, encoding="utf-8")
-    return {"success": True, "rule_count": len(parsed)}
+    log_event(logger, logging.WARNING, "rules_updated", analyst_id=actor.analyst_id, rule_count=len(validated_rules))
+    return {"success": True, "rule_count": len(validated_rules)}
 
 
 @router.get("/system/status")
@@ -270,9 +647,17 @@ async def system_status(_: RoleContext = Depends(require_any_role("ADMIN"))):
 
 
 @router.post("/cache/clear")
-async def clear_cache(_: RoleContext = Depends(require_any_role("ADMIN"))):
-    analysis_cache.clear()
-    return {"success": True}
+async def clear_cache(identity: RoleContext = Depends(require_any_role("ADMIN"))):
+    if identity.tenant_id:
+        cleared = analysis_cache.clear_tenant(identity.tenant_id)
+        return {"success": True, "scope": "tenant", "tenant_id": identity.tenant_id, "cleared": cleared}
+    if identity.is_platform_admin or settings.is_local_env:
+        analysis_cache.clear()
+        return {"success": True, "scope": "global"}
+    raise HTTPException(
+        status_code=403,
+        detail="Tenant context or platform administrator authority is required to clear cache.",
+    )
 
 
 @router.get("/export/audit-report")
@@ -280,8 +665,8 @@ async def export_audit_report(
     start_date: str | None = Query(default=None),
     end_date: str | None = Query(default=None),
     analyst_id: str | None = Query(default=None),
-    db: AsyncSession = Depends(get_db),
-    _: RoleContext = Depends(require_any_role("ADMIN", "AUDITOR")),
+    identity: RoleContext = Depends(require_any_role("ADMIN", "AUDITOR")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     start = datetime.fromisoformat(start_date) if start_date else datetime.now(timezone.utc) - timedelta(days=1)
     end = datetime.fromisoformat(end_date) if end_date else datetime.now(timezone.utc)
@@ -290,6 +675,7 @@ async def export_audit_report(
         start_date=start,
         end_date=end,
         analyst_id=analyst_id,
+        tenant_id=identity.tenant_id,
     )
     return Response(
         content=pdf.getvalue(),
@@ -301,10 +687,17 @@ async def export_audit_report(
 @router.get("/export/evidence/{conv_id}")
 async def export_evidence(
     conv_id: str,
-    db: AsyncSession = Depends(get_db),
-    _: RoleContext = Depends(require_any_role("ADMIN", "AUDITOR")),
+    identity: RoleContext = Depends(require_any_role("ADMIN", "AUDITOR")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
-    artifact = await compliance_exporter.export_conversation_evidence(db, conversation_id=conv_id)
+    try:
+        artifact = await compliance_exporter.export_conversation_evidence(
+            db,
+            conversation_id=conv_id,
+            tenant_id=identity.tenant_id,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail="Conversation not found.") from exc
     return Response(
         content=artifact.getvalue(),
         media_type="application/json",
@@ -315,10 +708,10 @@ async def export_evidence(
 @router.post("/export/evidence/{conv_id}")
 async def export_evidence_post(
     conv_id: str,
-    db: AsyncSession = Depends(get_db),
-    _: RoleContext = Depends(require_any_role("ADMIN", "AUDITOR")),
+    identity: RoleContext = Depends(require_any_role("ADMIN", "AUDITOR")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
-    return await export_evidence(conv_id=conv_id, db=db, _=_)
+    return await export_evidence(conv_id=conv_id, identity=identity, db=db)
 
 
 @router.post("/audit-log/export")
@@ -327,8 +720,8 @@ async def export_audit_log_csv(
     end_date: str | None = Query(default=None),
     analyst_id: str | None = Query(default=None),
     conv_id: str | None = Query(default=None),
-    db: AsyncSession = Depends(get_db),
-    _: RoleContext = Depends(require_any_role("ADMIN", "AUDITOR")),
+    identity: RoleContext = Depends(require_any_role("ADMIN", "AUDITOR")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     start = datetime.fromisoformat(start_date) if start_date else datetime.now(timezone.utc) - timedelta(days=1)
     end = datetime.fromisoformat(end_date) if end_date else datetime.now(timezone.utc)
@@ -338,6 +731,8 @@ async def export_audit_log_csv(
         .where(AuditLog.created_at <= end)
         .order_by(AuditLog.created_at.desc())
     )
+    if identity.tenant_id is not None:
+        stmt = stmt.where(AuditLog.tenant_id == identity.tenant_id)
     if analyst_id:
         stmt = stmt.where(AuditLog.analyst_id == analyst_id)
     if conv_id:
@@ -382,10 +777,12 @@ async def export_audit_log_csv(
 @router.delete("/conversations/{conv_id}")
 async def delete_conversation_content(
     conv_id: str,
-    db: AsyncSession = Depends(get_db),
     identity: RoleContext = Depends(require_any_role("ADMIN")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     stmt = select(Message).where(Message.conv_id == conv_id)
+    if identity.tenant_id is not None:
+        stmt = stmt.where(Message.tenant_id == identity.tenant_id)
     result = await db.execute(stmt)
     messages = list(result.scalars().all())
     for message in messages:
@@ -399,3 +796,57 @@ async def delete_conversation_content(
         analyst_id=identity.analyst_id,
     )
     return {"success": True, "redacted_messages": len(messages)}
+
+
+@router.get("/siem/dead-letter")
+async def list_siem_dead_letter_events(
+    limit: int = Query(default=50, ge=1, le=200),
+    identity: RoleContext = Depends(require_any_role("ADMIN", "AUDITOR")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    stmt = (
+        select(SIEMOutbox)
+        .where(SIEMOutbox.status == "dead_letter")
+        .order_by(SIEMOutbox.updated_at.desc())
+        .limit(limit)
+    )
+    if identity.tenant_id is not None:
+        stmt = stmt.where(SIEMOutbox.tenant_id == identity.tenant_id)
+    rows = list((await db.execute(stmt)).scalars().all())
+    return {
+        "items": [
+            {
+                "event_id": row.event_id,
+                "event_type": row.event_type,
+                "conversation_id": row.conversation_id,
+                "attempt_count": row.attempt_count,
+                "max_attempts": row.max_attempts,
+                "last_error": row.last_error,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+                "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+            }
+            for row in rows
+        ]
+    }
+
+
+@router.post("/siem/dead-letter/{event_id}/replay")
+async def replay_siem_dead_letter_event(
+    event_id: str,
+    reason: str = Query(default="operator_replay"),
+    identity: RoleContext = Depends(require_any_role("ADMIN")),
+    db: AsyncSession = Depends(get_tenant_db),
+):
+    if not identity.tenant_id:
+        raise HTTPException(status_code=403, detail="Tenant context is required for dead-letter replay.")
+    row = await siem_forwarder.replay_dead_letter_event(
+        db,
+        tenant_id=identity.tenant_id,
+        event_id=event_id,
+        actor_id=identity.analyst_id,
+        reason=reason,
+    )
+    if row is None:
+        raise HTTPException(status_code=404, detail="Dead-letter SIEM event not found.")
+    await db.commit()
+    return {"success": True, "event_id": row.event_id, "status": row.status}

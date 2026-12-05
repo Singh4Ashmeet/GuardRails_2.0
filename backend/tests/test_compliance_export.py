@@ -86,7 +86,35 @@ def test_evidence_export_returns_sealed_payload(monkeypatch):
     ).getvalue()
     payload = json.loads(artifact.decode("utf-8"))
     assert "ciphertext" in payload
-    assert payload["algorithm"] in {"AES-256-GCM", "GUARDAXIS-SHA256-STREAM-V1"}
+    assert payload["version"] == 2
+    assert payload["algorithm"] == "AES-256-GCM"
+    assert payload["key_id"].startswith("k2-")
+
+
+def test_evidence_export_fails_closed_when_encryption_unavailable(monkeypatch):
+    import asyncio
+    from backend.core import security_envelope as se_module
+    from backend.core.security_envelope import CryptoDependencyError
+
+    exporter = ComplianceExporter()
+    session = FakeSession(execute_results=[[], []])
+
+    async def fake_history(db, conv_id, client_history=None):
+        return [{"role": "user", "content": "sensitive-transcript-data", "turn": 1}]
+
+    async def fake_trail(db, conv_id):
+        return [{"audit_id": "aud_1", "content_hash": "abc"}]
+
+    monkeypatch.setattr("backend.services.compliance_export.fetch_conversation_history", fake_history)
+    monkeypatch.setattr("backend.services.compliance_export.get_audit_trail", fake_trail)
+    monkeypatch.setattr(se_module, "AESGCM", None)
+
+    result = None
+    with __import__("pytest").raises(CryptoDependencyError):
+        result = asyncio.run(
+            exporter.export_conversation_evidence(session, conversation_id="conv_fail_closed")
+        )
+    assert result is None
 
 
 def test_circuit_breaker_opens_after_repeated_failures():

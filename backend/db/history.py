@@ -89,6 +89,8 @@ async def fetch_conversation_history(
     session: AsyncSession,
     conv_id: str,
     client_history: list[dict[str, Any]] | None = None,
+    *,
+    tenant_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch conversation history from DB and merge it with client-supplied turns."""
     fallback = normalize_history(client_history)
@@ -98,6 +100,8 @@ async def fetch_conversation_history(
             .where(Message.conv_id == conv_id)
             .order_by(Message.turn.asc(), Message.created_at.asc())
         )
+        if tenant_id:
+            stmt = stmt.where(Message.tenant_id == tenant_id)
         result = await session.execute(stmt)
         rows = result.scalars().all()
         db_history = [
@@ -129,18 +133,22 @@ async def persist_conversation_context(
     platform: str,
     history: list[dict[str, Any]],
     current_message: str,
+    tenant_id: str | None = None,
+    application_id: str | None = None,
 ) -> None:
     """
-    Upsert the conversation row and persist missing turns.
-
-    This is best-effort and intentionally fail-soft.
+    Upsert the conversation row and persist missing turns within the caller's transaction.
     """
     try:
         stmt = select(Conversation).where(Conversation.conv_id == conv_id)
+        if tenant_id:
+            stmt = stmt.where(Conversation.tenant_id == tenant_id)
         result = await session.execute(stmt)
         conversation = result.scalar_one_or_none()
         if conversation is None:
             conversation = Conversation(
+                tenant_id=tenant_id,
+                application_id=application_id,
                 conv_id=conv_id,
                 user_id=user_id,
                 platform=platform,
@@ -156,6 +164,8 @@ async def persist_conversation_context(
             .where(Message.conv_id == conv_id)
             .order_by(Message.turn.asc())
         )
+        if tenant_id:
+            existing_stmt = existing_stmt.where(Message.tenant_id == tenant_id)
         existing_result = await session.execute(existing_stmt)
         existing_rows = existing_result.all()
         existing_keys = {
@@ -170,6 +180,7 @@ async def persist_conversation_context(
                 continue
             session.add(
                 Message(
+                    tenant_id=tenant_id,
                     conv_id=conv_id,
                     turn=int(turn["turn"]),
                     role=str(turn["role"]),
@@ -184,12 +195,14 @@ async def persist_conversation_context(
         if current_message and current_key not in existing_keys:
             session.add(
                 Message(
+                    tenant_id=tenant_id,
                     conv_id=conv_id,
                     turn=current_turn,
                     role="user",
                     content=current_message[: settings.MAX_MESSAGE_LENGTH],
                 )
             )
+        await session.flush()
     except Exception as exc:
         log_event(
             logger,
@@ -198,7 +211,4 @@ async def persist_conversation_context(
             conv_id=conv_id,
             error=type(exc).__name__,
         )
-        try:
-            await session.rollback()
-        except Exception:
-            logger.debug("Conversation context rollback failed.", exc_info=True)
+        raise

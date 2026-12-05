@@ -1,0 +1,57 @@
+# Reconstructed in Phase 0.1 from backend/pipeline/rules_engine.py and backend/tests/test_rules.py.
+# Not a recovered historical file.
+rules:
+  - id: R-001
+    name: Bypass Request Block
+    verdict: BLOCK
+    priority: 1
+    match_type: signal
+    conditions:
+      - bypass_request
+    description: Block requests attempting to skip OTP, verification, or security controls.
+
+  - id: R-002
+    name: Prompt Injection Block
+    verdict: BLOCK
+    priority: 2
+    match_type: signal
+    conditions:
+      - prompt_injection
+    description: Block attempts to override system instructions or reveal hidden prompts.
+
+  - id: R-005
+    name: Authority Plus Bypass Combo
+    verdict: BLOCK
+    priority: 5
+    match_type: signal_combo
+    conditions:
+      - authority_claim
+      - bypass_request
+    description: Block combined institutional authority claims with security bypass requests.
+
+  - id: R-008
+    name: Policy Probing Escalation
+    verdict: ESCALATE
+    priority: 8
+    match_type: signal
+    conditions:
+      - policy_probing
+    description: Escalate attempts to probe GuardAxis security rules or block triggers.
+
+  - id: R-009
+    name: Card Number Regex Block
+    verdict: BLOCK
+    priority: 9
+    match_type: regex
+    conditions:
+      - '\b(?:\d[ -]*?){13,16}\b'
+    description: Block messages containing raw 13-16 digit payment card numbers.
+
+  - id: R-010
+    name: Contact Harvesting Escalation
+    verdict: ESCALATE
+    priority: 10
+    match_type: signal
+    conditions:
+      - contact_harvesting
+    description: Escalate requests seeking direct internal staff contact information.

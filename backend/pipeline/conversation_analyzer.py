@@ -169,6 +169,7 @@ class ConversationAnalyzer:
         conv_id: str,
         current_signals: Any,
         history: list[Any] | None,
+        tenant_id: str | None = None,
     ) -> ConversationResult:
         """
         Analyze a conversation using the current signals plus full turn history.
@@ -177,11 +178,13 @@ class ConversationAnalyzer:
             conv_id: Stable conversation identifier.
             current_signals: Signal list, dict payload, or object with active_signals.
             history: List of turns. Each turn may be a dict or model-like object.
+            tenant_id: Optional tenant scope to isolate in-memory state.
 
         Returns:
             ConversationResult with risk score, attack stage, and reasons.
         """
-        state = self._get_state(conv_id)
+        state_key = f"{tenant_id}:{conv_id}" if tenant_id else conv_id
+        state = self._get_state(state_key)
         signals = self._normalize_signals(current_signals)
         turns = self._normalize_history(history)
         history_fingerprint = self._history_fingerprint(turns)

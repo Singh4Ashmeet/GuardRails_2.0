@@ -1,0 +1,530 @@
+"""Phase Q2.1.3.4b Loop 1: Audit function validates authorization nonce.
+
+Revision ID: 0010_phase_q2_cp_audit_nonce
+Revises: 0009_phase_q2_cp_authz
+Create Date: 2026-12-05
+
+Replaces caller-supplied actor_analyst_id with authorization_nonce parameter.
+The function validates the nonce, derives the analyst_id, verifies platform-admin
+status, and marks the nonce used — all in a single atomic operation.
+"""
+from __future__ import annotations
+
+from alembic import op
+from sqlalchemy import text
+
+
+revision = "0010_phase_q2_cp_audit_nonce"
+down_revision = "0009_phase_q2_cp_authz"
+branch_labels = None
+depends_on = None
+
+
+def upgrade() -> None:
+    conn = op.get_bind()
+    if conn.dialect.name != "postgresql":
+        return
+
+    conn.execute(
+        text(
+            """
+            CREATE OR REPLACE FUNCTION public.fn_append_control_plane_audit_event(
+                p_audit_scope varchar(16),
+                p_tenant_id varchar(64),
+                p_authorization_nonce varchar(64),
+                p_event_type varchar(100),
+                p_cluster_id varchar(64),
+                p_binding_id varchar(64),
+                p_details jsonb
+            )
+            RETURNS TABLE(
+                event_id varchar(64),
+                prev_hash varchar(64),
+                content_hash varchar(64),
+                chain_seq bigint
+            )
+            LANGUAGE plpgsql
+            SECURITY DEFINER
+            SET search_path = pg_catalog, public
+            AS $$
+            DECLARE
+                v_actor_analyst_id varchar(64);
+                v_actor_ok boolean;
+                v_org_exists boolean;
+                v_cluster_exists boolean;
+                v_binding_tenant varchar(64);
+                v_binding_cluster varchar(64);
+                v_lock_key bigint;
+                v_prev_hash varchar(64);
+                v_prev_seq bigint;
+                v_next_seq bigint;
+                v_canonical_details text;
+                v_content_hash varchar(64);
+                v_event_id varchar(64);
+                v_details jsonb;
+                v_auth_row control_plane_authorizations%ROWTYPE;
+            BEGIN
+                -- Validate authorization nonce and derive actor identity
+                IF p_authorization_nonce IS NULL OR trim(p_authorization_nonce) = '' THEN
+                    RAISE EXCEPTION 'Authorization nonce is required.';
+                END IF;
+
+                SELECT *
+                INTO v_auth_row
+                FROM public.control_plane_authorizations
+                WHERE nonce = p_authorization_nonce
+                FOR UPDATE;
+
+                IF NOT FOUND THEN
+                    RAISE EXCEPTION 'Invalid or expired authorization nonce.';
+                END IF;
+
+                IF v_auth_row.used_at IS NOT NULL THEN
+                    RAISE EXCEPTION 'Authorization nonce already used.';
+                END IF;
+
+                IF v_auth_row.expires_at < pg_catalog.clock_timestamp() THEN
+                    RAISE EXCEPTION 'Authorization nonce expired.';
+                END IF;
+
+                -- Verify the operation type matches the authorization
+                IF v_auth_row.operation_type <> p_event_type THEN
+                    RAISE EXCEPTION 'Authorization nonce not valid for this operation type.';
+                END IF;
+
+                -- Verify tenant_id matches (NULL for platform, specific for tenant)
+                IF p_audit_scope = 'tenant' THEN
+                    IF v_auth_row.tenant_id IS NULL OR v_auth_row.tenant_id <> p_tenant_id THEN
+                        RAISE EXCEPTION 'Authorization nonce tenant mismatch.';
+                    END IF;
+                ELSE
+                    IF v_auth_row.tenant_id IS NOT NULL THEN
+                        RAISE EXCEPTION 'Authorization nonce not valid for platform scope.';
+                    END IF;
+                END IF;
+
+                -- Derive the authenticated actor
+                v_actor_analyst_id := v_auth_row.analyst_id;
+
+                -- Revalidate actor is still an active platform administrator
+                SELECT (a.is_active AND a.status = 'active' AND a.is_platform_admin)
+                INTO v_actor_ok
+                FROM public.analysts a
+                WHERE a.id = v_actor_analyst_id;
+
+                IF NOT COALESCE(v_actor_ok, false) THEN
+                    RAISE EXCEPTION 'Actor is invalid, inactive, or lacks platform administrator authority.';
+                END IF;
+
+                -- Mark nonce as used (prevents replay)
+                UPDATE public.control_plane_authorizations
+                SET used_at = pg_catalog.clock_timestamp()
+                WHERE nonce = p_authorization_nonce;
+
+                -- Validate audit_scope
+                IF p_audit_scope IS NULL OR p_audit_scope NOT IN ('tenant', 'platform') THEN
+                    RAISE EXCEPTION 'Invalid audit_scope: %', p_audit_scope;
+                END IF;
+
+                IF p_audit_scope = 'tenant' THEN
+                    IF p_tenant_id IS NULL OR p_tenant_id !~ '^[A-Za-z0-9_-]{1,64}$' THEN
+                        RAISE EXCEPTION 'Valid tenant_id is required for tenant audit_scope.';
+                    END IF;
+                    SELECT EXISTS(
+                        SELECT 1 FROM public.organizations o WHERE o.id = p_tenant_id
+                    ) INTO v_org_exists;
+                    IF NOT v_org_exists THEN
+                        RAISE EXCEPTION 'Referenced organization does not exist.';
+                    END IF;
+                ELSE
+                    IF p_tenant_id IS NOT NULL THEN
+                        RAISE EXCEPTION 'tenant_id must be NULL for platform audit_scope.';
+                    END IF;
+                END IF;
+
+                -- Validate event_type against allowlist
+                IF p_event_type IS NULL OR p_event_type NOT IN (
+                    'openbao_cluster_registered',
+                    'openbao_cluster_updated',
+                    'openbao_binding_created',
+                    'openbao_binding_activated',
+                    'openbao_binding_suspended',
+                    'openbao_binding_resumed',
+                    'openbao_binding_rotation_initiated',
+                    'openbao_binding_rotation_completed',
+                    'openbao_binding_cleanup_pending',
+                    'openbao_binding_cleanup_verified',
+                    'openbao_binding_deprovisioned',
+                    'openbao_binding_verification_failed',
+                    'openbao_lifecycle_transition_rejected'
+                ) THEN
+                    RAISE EXCEPTION 'Unsupported control-plane audit event_type: %', p_event_type;
+                END IF.
+
+                -- Validate cluster_id if provided
+                IF p_cluster_id IS NOT NULL THEN
+                    SELECT EXISTS(
+                        SELECT 1 FROM public.openbao_clusters c WHERE c.id = p_cluster_id
+                    ) INTO v_cluster_exists;
+                    IF NOT v_cluster_exists THEN
+                        RAISE EXCEPTION 'Referenced openbao_cluster does not exist.';
+                    END IF;
+                END IF.
+
+                -- Validate binding_id if provided
+                IF p_binding_id IS NOT NULL THEN
+                    SELECT b.tenant_id, b.cluster_id
+                    INTO v_binding_tenant, v_binding_cluster
+                    FROM public.tenant_openbao_bindings b
+                    WHERE b.id = p_binding_id;
+
+                    IF v_binding_tenant IS NULL THEN
+                        RAISE EXCEPTION 'Referenced tenant_openbao_binding does not exist.';
+                    END IF.
+                    IF p_audit_scope = 'tenant' AND v_binding_tenant <> p_tenant_id THEN
+                        RAISE EXCEPTION 'Binding tenant_id mismatch.';
+                    END IF.
+                    IF p_cluster_id IS NOT NULL AND v_binding_cluster <> p_cluster_id THEN
+                        RAISE EXCEPTION 'Binding cluster_id mismatch.';
+                    END IF.
+                END IF.
+
+                -- Validate details
+                v_details := COALESCE(p_details, '{}'::jsonb);
+                IF pg_catalog.jsonb_typeof(v_details) <> 'object' THEN
+                    RAISE EXCEPTION 'Audit details must be a JSON object.';
+                END IF.
+                IF pg_catalog.octet_length(v_details::text) > 16384 THEN
+                    RAISE EXCEPTION 'Audit details payload exceeds maximum size.';
+                END IF.
+                IF v_details ?| ARRAY[
+                    'prev_hash', 'content_hash', 'secret_id', 'client_token',
+                    'root_token', 'private_key', 'dek', 'wrapped_dek', 'authorization'
+                ] THEN
+                    RAISE EXCEPTION 'Forbidden hash or secret field in audit details.';
+                END IF.
+
+                -- Acquire per-chain advisory lock
+                v_lock_key := pg_catalog.hashtextextended(
+                    'audit_chain:' || p_audit_scope || ':' || COALESCE(p_tenant_id, ''),
+                    0
+                );
+                PERFORM pg_catalog.pg_advisory_xact_lock(v_lock_key);
+
+                -- Get predecessor
+                IF p_audit_scope = 'tenant' THEN
+                    SELECT ae.content_hash, ae.chain_seq
+                    INTO v_prev_hash, v_prev_seq
+                    FROM public.audit_events ae
+                    WHERE ae.audit_scope = 'tenant'
+                      AND ae.tenant_id = p_tenant_id
+                    ORDER BY ae.chain_seq DESC NULLS LAST, ae.created_at DESC, ae.id DESC
+                    LIMIT 1;
+                ELSE
+                    SELECT ae.content_hash, ae.chain_seq
+                    INTO v_prev_hash, v_prev_seq
+                    FROM public.audit_events ae
+                    WHERE ae.audit_scope = 'platform'
+                      AND ae.tenant_id IS NULL
+                    ORDER BY ae.chain_seq DESC NULLS LAST, ae.created_at DESC, ae.id DESC
+                    LIMIT 1;
+                END IF.
+
+                v_prev_hash := COALESCE(v_prev_hash, pg_catalog.repeat('0', 64));
+                v_next_seq := COALESCE(v_prev_seq, 0) + 1;
+                v_canonical_details := public.fn_canonical_jsonb(v_details);
+
+                v_content_hash := pg_catalog.encode(
+                    pg_catalog.sha256(
+                        pg_catalog.convert_to(
+                            'v2|' || v_prev_hash || '|' || p_audit_scope || '|' || COALESCE(p_tenant_id, '')
+                            || '|' || p_event_type || '|' || v_actor_analyst_id || '||' || v_canonical_details,
+                            'UTF8'
+                        )
+                    ),
+                    'hex'
+                );
+
+                v_event_id := pg_catalog.replace(pg_catalog.gen_random_uuid()::text, '-', '');
+
+                INSERT INTO public.audit_events (
+                    id,
+                    audit_scope,
+                    chain_version,
+                    chain_seq,
+                    tenant_id,
+                    event_type,
+                    analyst_id,
+                    conversation_id,
+                    details,
+                    prev_hash,
+                    content_hash,
+                    created_at
+                ) VALUES (
+                    v_event_id,
+                    p_audit_scope,
+                    2,
+                    v_next_seq,
+                    p_tenant_id,
+                    p_event_type,
+                    v_actor_analyst_id,
+                    NULL,
+                    v_details::json,
+                    v_prev_hash,
+                    v_content_hash,
+                    pg_catalog.clock_timestamp()
+                );
+
+                RETURN QUERY SELECT v_event_id, v_prev_hash, v_content_hash, v_next_seq;
+            END;
+            $$;
+            """
+        )
+    )
+
+    # Re-grant EXECUTE to guardaxis_control_plane (function was recreated)
+    conn.execute(
+        text(
+            "REVOKE ALL ON FUNCTION public.fn_append_control_plane_audit_event("
+            "varchar, varchar, varchar, varchar, varchar, varchar, jsonb) FROM PUBLIC"
+        )
+    )
+    conn.execute(
+        text(
+            "GRANT EXECUTE ON FUNCTION public.fn_append_control_plane_audit_event("
+            "varchar, varchar, varchar, varchar, varchar, varchar, jsonb) TO guardaxis_control_plane"
+        )
+    )
+    conn.execute(
+        text(
+            "ALTER FUNCTION public.fn_append_control_plane_audit_event("
+            "varchar, varchar, varchar, varchar, varchar, varchar, jsonb) OWNER TO guardaxis_audit_fn_owner"
+        )
+    )
+
+
+def downgrade() -> None:
+    conn = op.get_bind()
+    if conn.dialect.name == "postgresql":
+        # Restore the previous function signature (with p_actor_analyst_id)
+        conn.execute(
+            text(
+                """
+                CREATE OR REPLACE FUNCTION public.fn_append_control_plane_audit_event(
+                    p_audit_scope varchar(16),
+                    p_tenant_id varchar(64),
+                    p_actor_analyst_id varchar(64),
+                    p_event_type varchar(100),
+                    p_cluster_id varchar(64),
+                    p_binding_id varchar(64),
+                    p_details jsonb
+                )
+                RETURNS TABLE(
+                    event_id varchar(64),
+                    prev_hash varchar(64),
+                    content_hash varchar(64),
+                    chain_seq bigint
+                )
+                LANGUAGE plpgsql
+                SECURITY DEFINER
+                SET search_path = pg_catalog, public
+                AS $$
+                DECLARE
+                    v_actor_ok boolean;
+                    v_org_exists boolean;
+                    v_cluster_exists boolean;
+                    v_binding_tenant varchar(64);
+                    v_binding_cluster varchar(64);
+                    v_lock_key bigint;
+                    v_prev_hash varchar(64);
+                    v_prev_seq bigint;
+                    v_next_seq bigint;
+                    v_canonical_details text;
+                    v_content_hash varchar(64);
+                    v_event_id varchar(64);
+                    v_details jsonb;
+                BEGIN
+                    IF p_audit_scope IS NULL OR p_audit_scope NOT IN ('tenant', 'platform') THEN
+                        RAISE EXCEPTION 'Invalid audit_scope: %', p_audit_scope;
+                    END IF;
+
+                    IF p_audit_scope = 'tenant' THEN
+                        IF p_tenant_id IS NULL OR p_tenant_id !~ '^[A-Za-z0-9_-]{1,64}$' THEN
+                            RAISE EXCEPTION 'Valid tenant_id is required for tenant audit_scope.';
+                        END IF.
+                        SELECT EXISTS(
+                            SELECT 1 FROM public.organizations o WHERE o.id = p_tenant_id
+                        ) INTO v_org_exists;
+                        IF NOT v_org_exists THEN
+                            RAISE EXCEPTION 'Referenced organization does not exist.';
+                        END IF.
+                    ELSE
+                        IF p_tenant_id IS NOT NULL THEN
+                            RAISE EXCEPTION 'tenant_id must be NULL for platform audit_scope.';
+                        END IF.
+                    END IF.
+
+                    IF p_actor_analyst_id IS NULL OR trim(p_actor_analyst_id) = '' THEN
+                        RAISE EXCEPTION 'Initiating actor analyst_id is required.';
+                    END IF.
+
+                    SELECT (a.is_active AND a.status = 'active' AND a.is_platform_admin)
+                    INTO v_actor_ok
+                    FROM public.analysts a
+                    WHERE a.id = p_actor_analyst_id;
+
+                    IF NOT COALESCE(v_actor_ok, false) THEN
+                        RAISE EXCEPTION 'Actor is invalid, inactive, or lacks platform administrator authority.';
+                    END IF.
+
+                    IF p_event_type IS NULL OR p_event_type NOT IN (
+                        'openbao_cluster_registered',
+                        'openbao_cluster_updated',
+                        'openbao_binding_created',
+                        'openbao_binding_activated',
+                        'openbao_binding_suspended',
+                        'openbao_binding_resumed',
+                        'openbao_binding_rotation_initiated',
+                        'openbao_binding_rotation_completed',
+                        'openbao_binding_cleanup_pending',
+                        'openbao_binding_cleanup_verified',
+                        'openbao_binding_deprovisioned',
+                        'openbao_binding_verification_failed',
+                        'openbao_lifecycle_transition_rejected'
+                    ) THEN
+                        RAISE EXCEPTION 'Unsupported control-plane audit event_type: %', p_event_type;
+                    END IF.
+
+                    IF p_cluster_id IS NOT NULL THEN
+                        SELECT EXISTS(
+                            SELECT 1 FROM public.openbao_clusters c WHERE c.id = p_cluster_id
+                        ) INTO v_cluster_exists;
+                        IF NOT v_cluster_exists THEN
+                            RAISE EXCEPTION 'Referenced openbao_cluster does not exist.';
+                        END IF.
+                    END IF.
+
+                    IF p_binding_id IS NOT NULL THEN
+                        SELECT b.tenant_id, b.cluster_id
+                        INTO v_binding_tenant, v_binding_cluster
+                        FROM public.tenant_openbao_bindings b
+                        WHERE b.id = p_binding_id;
+
+                        IF v_binding_tenant IS NULL THEN
+                            RAISE EXCEPTION 'Referenced tenant_openbao_binding does not exist.';
+                        END IF.
+                        IF p_audit_scope = 'tenant' AND v_binding_tenant <> p_tenant_id THEN
+                            RAISE EXCEPTION 'Binding tenant_id mismatch.';
+                        END IF.
+                        IF p_cluster_id IS NOT NULL AND v_binding_cluster <> p_cluster_id THEN
+                            RAISE EXCEPTION 'Binding cluster_id mismatch.';
+                        END IF.
+                    END IF.
+
+                    v_details := COALESCE(p_details, '{}'::jsonb);
+                    IF pg_catalog.jsonb_typeof(v_details) <> 'object' THEN
+                        RAISE EXCEPTION 'Audit details must be a JSON object.';
+                    END IF.
+                    IF pg_catalog.octet_length(v_details::text) > 16384 THEN
+                        RAISE EXCEPTION 'Audit details payload exceeds maximum size.';
+                    END IF.
+                    IF v_details ?| ARRAY[
+                        'prev_hash', 'content_hash', 'secret_id', 'client_token',
+                        'root_token', 'private_key', 'dek', 'wrapped_dek', 'authorization'
+                    ] THEN
+                        RAISE EXCEPTION 'Forbidden hash or secret field in audit details.';
+                    END IF.
+
+                    v_lock_key := pg_catalog.hashtextextended(
+                        'audit_chain:' || p_audit_scope || ':' || COALESCE(p_tenant_id, ''),
+                        0
+                    );
+                    PERFORM pg_catalog.pg_advisory_xact_lock(v_lock_key);
+
+                    IF p_audit_scope = 'tenant' THEN
+                        SELECT ae.content_hash, ae.chain_seq
+                        INTO v_prev_hash, v_prev_seq
+                        FROM public.audit_events ae
+                        WHERE ae.audit_scope = 'tenant'
+                          AND ae.tenant_id = p_tenant_id
+                        ORDER BY ae.chain_seq DESC NULLS LAST, ae.created_at DESC, ae.id DESC
+                        LIMIT 1;
+                    ELSE
+                        SELECT ae.content_hash, ae.chain_seq
+                        INTO v_prev_hash, v_prev_seq
+                        FROM public.audit_events ae
+                        WHERE ae.audit_scope = 'platform'
+                          AND ae.tenant_id IS NULL
+                        ORDER BY ae.chain_seq DESC NULLS LAST, ae.created_at DESC, ae.id DESC
+                        LIMIT 1;
+                    END IF.
+
+                    v_prev_hash := COALESCE(v_prev_hash, pg_catalog.repeat('0', 64));
+                    v_next_seq := COALESCE(v_prev_seq, 0) + 1;
+                    v_canonical_details := public.fn_canonical_jsonb(v_details);
+
+                    v_content_hash := pg_catalog.encode(
+                        pg_catalog.sha256(
+                            pg_catalog.convert_to(
+                                'v2|' || v_prev_hash || '|' || p_audit_scope || '|' || COALESCE(p_tenant_id, '')
+                                || '|' || p_event_type || '|' || p_actor_analyst_id || '||' || v_canonical_details,
+                                'UTF8'
+                            )
+                        ),
+                        'hex'
+                    );
+
+                    v_event_id := pg_catalog.replace(pg_catalog.gen_random_uuid()::text, '-', '');
+
+                    INSERT INTO public.audit_events (
+                        id,
+                        audit_scope,
+                        chain_version,
+                        chain_seq,
+                        tenant_id,
+                        event_type,
+                        analyst_id,
+                        conversation_id,
+                        details,
+                        prev_hash,
+                        content_hash,
+                        created_at
+                    ) VALUES (
+                        v_event_id,
+                        p_audit_scope,
+                        2,
+                        v_next_seq,
+                        p_tenant_id,
+                        p_event_type,
+                        p_actor_analyst_id,
+                        NULL,
+                        v_details::json,
+                        v_prev_hash,
+                        v_content_hash,
+                        pg_catalog.clock_timestamp()
+                    );
+
+                    RETURN QUERY SELECT v_event_id, v_prev_hash, v_content_hash, v_next_seq;
+                END;
+                $$;
+                """
+            )
+        )
+        conn.execute(
+            text(
+                "REVOKE ALL ON FUNCTION public.fn_append_control_plane_audit_event("
+                "varchar, varchar, varchar, varchar, varchar, varchar, jsonb) FROM PUBLIC"
+            )
+        )
+        conn.execute(
+            text(
+                "GRANT EXECUTE ON FUNCTION public.fn_append_control_plane_audit_event("
+                "varchar, varchar, varchar, varchar, varchar, varchar, jsonb) TO guardaxis_control_plane"
+            )
+        )
+        conn.execute(
+            text(
+                "ALTER FUNCTION public.fn_append_control_plane_audit_event("
+                "varchar, varchar, varchar, varchar, varchar, varchar, jsonb) OWNER TO guardaxis_audit_fn_owner"
+            )
+        )

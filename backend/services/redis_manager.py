@@ -3,6 +3,7 @@ Redis-backed session and queue helpers with in-memory fallback.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import secrets
@@ -16,14 +17,23 @@ from config.settings import settings
 
 logger = logging.getLogger(__name__)
 
+
+def _hash_session_token(token: str) -> str:
+    """Return a SHA-256 hex digest so raw session tokens are never stored."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
 try:
     import redis.asyncio as redis_asyncio  # type: ignore[import-not-found]
 except Exception:  # pragma: no cover - optional dependency
     redis_asyncio = None
 
 
+class SessionStoreUnavailableError(RuntimeError):
+    """Raised when a configured Redis session store is unreachable or fails."""
+
+
 class RedisManager:
-    """Use Redis when available and silently degrade to in-memory storage."""
+    """Use Redis when configured, failing closed on runtime errors."""
 
     def __init__(self, redis_dsn: str) -> None:
         self.redis_dsn = redis_dsn
@@ -31,9 +41,10 @@ class RedisManager:
         self._memory_sessions: dict[str, tuple[float, dict[str, Any]]] = {}
         self._memory_rate_limits: dict[str, tuple[int, int]] = {}
         self._memory_queue: deque[dict[str, Any]] = deque(maxlen=10000)
+        self._memory_siem_queues: dict[str, deque[dict[str, Any]]] = {}
         self._memory_kv: dict[str, tuple[float, Any]] = {}
         self._client = None
-        if redis_asyncio is not None:
+        if redis_asyncio is not None and redis_dsn and redis_dsn.strip():
             try:
                 self._client = redis_asyncio.from_url(redis_dsn, decode_responses=True)
             except Exception:
@@ -64,63 +75,194 @@ class RedisManager:
         analyst_id: str,
         email: str,
         roles: list[str],
+        tenant_id: str | None = None,
         ttl_seconds: int | None = None,
         ip_address: str | None = None,
         user_agent: str | None = None,
     ) -> str:
         token = secrets.token_urlsafe(32)
+        token_hash = _hash_session_token(token)
         ttl = ttl_seconds or settings.SESSION_TTL_SECONDS
+        now = time.time()
         payload = {
             "analyst_id": analyst_id,
+            "tenant_id": tenant_id,
             "email": email,
             "roles": roles,
+            "principal_type": "human",
             "ip_address": ip_address,
             "user_agent": user_agent,
-            "created_at": int(time.time()),
+            "created_at": now,
+            "expires_at": now + ttl,
         }
         if self._client is not None:
             try:
-                await self._client.setex(f"session:{token}", ttl, json.dumps(payload))
+                await self._client.setex(f"session:{token_hash}", ttl, json.dumps(payload))
+                await self._client.sadd(f"user_sessions:{analyst_id}", token_hash)
+                await self._client.expire(f"user_sessions:{analyst_id}", ttl)
+                if tenant_id:
+                    tenant_key = f"user_tenant_sessions:{analyst_id}:{tenant_id}"
+                    await self._client.sadd(tenant_key, token_hash)
+                    await self._client.expire(tenant_key, ttl)
                 return token
             except Exception as exc:
-                log_event(logger, logging.WARNING, "redis_session_create_failed", error=type(exc).__name__)
+                log_event(logger, logging.ERROR, "redis_session_create_failed", error=type(exc).__name__)
+                raise SessionStoreUnavailableError("Session store unavailable.") from exc
+
+        if not settings.is_local_env:
+            raise SessionStoreUnavailableError("Session store unavailable.")
 
         with self._lock:
             self._cleanup_memory()
-            self._memory_sessions[token] = (time.time() + ttl, payload)
+            self._memory_sessions[token_hash] = (now + ttl, payload)
         return token
 
     async def validate_session(self, token: str) -> dict[str, Any] | None:
+        if not token or not token.strip():
+            return None
+        token_hash = _hash_session_token(token.strip())
         ttl = settings.SESSION_REFRESH_SECONDS
+        now = time.time()
         if self._client is not None:
             try:
-                value = await self._client.get(f"session:{token}")
+                value = await self._client.get(f"session:{token_hash}")
                 if not value:
                     return None
-                await self._client.expire(f"session:{token}", ttl)
-                return json.loads(value)
+                payload = json.loads(value)
+                expires_at = payload.get("expires_at")
+                if expires_at is not None and float(expires_at) <= now:
+                    await self._client.delete(f"session:{token_hash}")
+                    return None
+                remaining = int(float(expires_at) - now) if expires_at is not None else ttl
+                await self._client.expire(f"session:{token_hash}", max(1, min(ttl, remaining)))
+                return payload
             except Exception as exc:
-                log_event(logger, logging.WARNING, "redis_session_validate_failed", error=type(exc).__name__)
+                log_event(logger, logging.ERROR, "redis_session_validate_failed", error=type(exc).__name__)
+                raise SessionStoreUnavailableError("Session store unavailable.") from exc
+
+        if not settings.is_local_env:
+            raise SessionStoreUnavailableError("Session store unavailable.")
 
         with self._lock:
             self._cleanup_memory()
-            item = self._memory_sessions.get(token)
+            item = self._memory_sessions.get(token_hash)
             if item is None:
                 return None
             _, payload = item
-            self._memory_sessions[token] = (time.time() + ttl, payload)
+            expires_at = payload.get("expires_at")
+            if expires_at is not None and float(expires_at) <= now:
+                self._memory_sessions.pop(token_hash, None)
+                return None
+            remaining = float(expires_at) - now if expires_at is not None else float(ttl)
+            self._memory_sessions[token_hash] = (now + max(1.0, min(float(ttl), remaining)), payload)
             return dict(payload)
 
     async def revoke_session(self, token: str) -> None:
+        if not token or not token.strip():
+            return
+        token_hash = _hash_session_token(token.strip())
         if self._client is not None:
             try:
-                await self._client.delete(f"session:{token}")
+                existing = await self._client.get(f"session:{token_hash}")
+                if existing:
+                    try:
+                        parsed = json.loads(existing)
+                        analyst_id = parsed.get("analyst_id")
+                        tenant_id = parsed.get("tenant_id")
+                        if analyst_id:
+                            await self._client.srem(f"user_sessions:{analyst_id}", token_hash)
+                            if tenant_id:
+                                await self._client.srem(
+                                    f"user_tenant_sessions:{analyst_id}:{tenant_id}",
+                                    token_hash,
+                                )
+                    except Exception:
+                        pass
+                await self._client.delete(f"session:{token_hash}")
                 return
             except Exception as exc:
-                log_event(logger, logging.WARNING, "redis_session_revoke_failed", error=type(exc).__name__)
+                log_event(logger, logging.ERROR, "redis_session_revoke_failed", error=type(exc).__name__)
+                raise SessionStoreUnavailableError("Session store unavailable.") from exc
+
+        if not settings.is_local_env:
+            raise SessionStoreUnavailableError("Session store unavailable.")
 
         with self._lock:
-            self._memory_sessions.pop(token, None)
+            self._memory_sessions.pop(token_hash, None)
+
+    async def revoke_user_tenant_sessions(self, analyst_id: str, tenant_id: str) -> None:
+        """Invalidate all active sessions for an operator within a specific organization."""
+        if not analyst_id or not tenant_id:
+            return
+        if self._client is not None:
+            try:
+                tenant_key = f"user_tenant_sessions:{analyst_id}:{tenant_id}"
+                user_key = f"user_sessions:{analyst_id}"
+                token_hashes = await self._client.smembers(tenant_key)
+                for token_hash in token_hashes or ():
+                    await self._client.delete(f"session:{token_hash}")
+                    await self._client.srem(user_key, token_hash)
+                await self._client.delete(tenant_key)
+                return
+            except Exception as exc:
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "redis_user_tenant_sessions_revoke_failed",
+                    error=type(exc).__name__,
+                )
+                raise SessionStoreUnavailableError("Session store unavailable.") from exc
+
+        if not settings.is_local_env:
+            raise SessionStoreUnavailableError("Session store unavailable.")
+
+        with self._lock:
+            to_delete = [
+                token_hash
+                for token_hash, (_, payload) in self._memory_sessions.items()
+                if payload.get("analyst_id") == analyst_id and payload.get("tenant_id") == tenant_id
+            ]
+            for token_hash in to_delete:
+                self._memory_sessions.pop(token_hash, None)
+
+    async def revoke_user_sessions(self, analyst_id: str) -> None:
+        """Invalidate all active sessions belonging to a specific operator across all organizations."""
+        if not analyst_id:
+            return
+        if self._client is not None:
+            try:
+                user_key = f"user_sessions:{analyst_id}"
+                token_hashes = await self._client.smembers(user_key)
+                tenant_ids: set[str] = set()
+                for token_hash in token_hashes or ():
+                    existing = await self._client.get(f"session:{token_hash}")
+                    if existing:
+                        try:
+                            tid = json.loads(existing).get("tenant_id")
+                            if tid:
+                                tenant_ids.add(str(tid))
+                        except Exception:
+                            pass
+                    await self._client.delete(f"session:{token_hash}")
+                for tid in tenant_ids:
+                    await self._client.delete(f"user_tenant_sessions:{analyst_id}:{tid}")
+                await self._client.delete(user_key)
+                return
+            except Exception as exc:
+                log_event(logger, logging.ERROR, "redis_user_sessions_revoke_failed", error=type(exc).__name__)
+                raise SessionStoreUnavailableError("Session store unavailable.") from exc
+
+        if not settings.is_local_env:
+            raise SessionStoreUnavailableError("Session store unavailable.")
+
+        with self._lock:
+            to_delete = [
+                token_hash
+                for token_hash, (_, payload) in self._memory_sessions.items()
+                if payload.get("analyst_id") == analyst_id
+            ]
+            for token_hash in to_delete:
+                self._memory_sessions.pop(token_hash, None)
 
     async def rate_limit(self, identifier: str, action: str, max_per_minute: int) -> bool:
         window_key = f"ratelimit:{identifier}:{action}:{int(time.time() // 60)}"
@@ -140,23 +282,43 @@ class RedisManager:
             self._memory_rate_limits[window_key] = (count, window_end)
             return count <= max_per_minute
 
-    async def enqueue_siem_event(self, event: dict[str, Any]) -> None:
+    async def enqueue_siem_event(
+        self,
+        event: dict[str, Any],
+        *,
+        tenant_id: str | None = None,
+    ) -> None:
+        effective_tenant = tenant_id or (event.get("tenant_id") if isinstance(event, dict) else None)
+        redis_key = f"siem:events:{effective_tenant}" if effective_tenant else "siem:events"
         if self._client is not None:
             try:
-                await self._client.rpush("siem:events", json.dumps(event))
+                await self._client.rpush(redis_key, json.dumps(event))
                 return
             except Exception as exc:
                 log_event(logger, logging.WARNING, "redis_siem_enqueue_failed", error=type(exc).__name__)
 
         with self._lock:
-            self._memory_queue.append(event)
+            if effective_tenant:
+                queue = self._memory_siem_queues.setdefault(
+                    str(effective_tenant),
+                    deque(maxlen=10000),
+                )
+                queue.append(event)
+            else:
+                self._memory_queue.append(event)
 
-    async def drain_siem_events(self, batch_size: int) -> list[dict[str, Any]]:
+    async def drain_siem_events(
+        self,
+        batch_size: int,
+        *,
+        tenant_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        redis_key = f"siem:events:{tenant_id}" if tenant_id else "siem:events"
         if self._client is not None:
             try:
                 events: list[dict[str, Any]] = []
                 for _ in range(batch_size):
-                    value = await self._client.lpop("siem:events")
+                    value = await self._client.lpop(redis_key)
                     if value is None:
                         break
                     events.append(json.loads(value))
@@ -166,8 +328,15 @@ class RedisManager:
 
         with self._lock:
             events: list[dict[str, Any]] = []
-            while self._memory_queue and len(events) < batch_size:
-                events.append(self._memory_queue.popleft())
+            target_queue = (
+                self._memory_siem_queues.get(tenant_id)
+                if tenant_id
+                else self._memory_queue
+            )
+            if target_queue is None:
+                return events
+            while target_queue and len(events) < batch_size:
+                events.append(target_queue.popleft())
             return events
 
     async def set_json(self, key: str, value: dict[str, Any], ttl_seconds: int) -> None:
@@ -203,6 +372,7 @@ class RedisManager:
             self._memory_sessions.clear()
             self._memory_rate_limits.clear()
             self._memory_queue.clear()
+            self._memory_siem_queues.clear()
             self._memory_kv.clear()
 
 

@@ -10,6 +10,7 @@ from backend.db.models import (
     ConversationAssignment,
     AnalystSession,
     AuditEvent,
+    ControlPlaneAuthorization,
 )
 from backend.db.audit import write_audit_entry, get_audit_trail
 from backend.db.analytics import collect_metrics_payload
@@ -24,6 +25,7 @@ __all__ = [
     "get_db", "init_db", "engine", "async_session_factory",
     "Base", "Conversation", "Message", "AuditLog", "AnalystAction",
     "AnalystUser", "UserRole", "ConversationAssignment", "AnalystSession", "AuditEvent",
+    "ControlPlaneAuthorization",
     "write_audit_entry", "get_audit_trail",
     "collect_metrics_payload",
     "build_history_fingerprint",

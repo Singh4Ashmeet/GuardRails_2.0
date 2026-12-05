@@ -1,0 +1,27 @@
+# Local-only OpenBao development harness for GuardAxis (Q2.1 Loop 1).
+# Single-node Raft provides local persistence only; it does NOT provide HA.
+services:
+  openbao:
+    image: ghcr.io/openbao/openbao:2.7.3
+    container_name: guardaxis-openbao-local
+    command: ["server", "-config=/openbao/config/openbao.hcl"]
+    restart: "no"
+    ports:
+      - "127.0.0.1:8200:8200"
+    volumes:
+      - ./config/openbao.hcl:/openbao/config/openbao.hcl:ro
+      - ./tls:/openbao/tls:ro
+      - guardaxis_openbao_raft_data:/openbao/file
+    cap_add:
+      - IPC_LOCK
+    networks:
+      - openbao_local
+
+volumes:
+  guardaxis_openbao_raft_data:
+    name: guardaxis_openbao_raft_data
+
+networks:
+  openbao_local:
+    name: guardaxis_openbao_local
+    driver: bridge

@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.db.audit import get_audit_trail
-from backend.db.database import get_db
+from backend.db.database import filter_supported_kwargs, get_tenant_db
 from backend.db.history import fetch_conversation_history
 from backend.db.models import AnalystAction, AuditLog, ConversationAssignment
 from backend.middleware.auth import require_operator_identity
@@ -101,6 +101,7 @@ def _build_operator_context(
         audit_row.conv_id,
         audit_row.signals_triggered or [],
         conversation_history,
+        tenant_id=getattr(audit_row, "tenant_id", None),
     )
 
     conversation_risk_score = analysis_context.get(
@@ -159,17 +160,33 @@ def _build_operator_context(
     }
 
 
-async def _find_assignment_for_audit(
+async def _find_assignment_for_case(
     db: AsyncSession,
-    audit_id: str,
+    *,
+    conv_id: str | None = None,
+    audit_id: str | None = None,
+    tenant_id: str | None = None,
 ) -> ConversationAssignment | None:
-    stmt = (
-        select(ConversationAssignment)
-        .where(ConversationAssignment.audit_id == audit_id)
-        .order_by(ConversationAssignment.assigned_at.desc())
-        .limit(1)
-    )
-    return (await db.execute(stmt)).scalar_one_or_none()
+    """Resolve the active/latest assignment for a conversation, falling back to audit_id."""
+    if conv_id:
+        conv_stmt = select(ConversationAssignment).where(
+            ConversationAssignment.conv_id == conv_id
+        )
+        if tenant_id is not None:
+            conv_stmt = conv_stmt.where(ConversationAssignment.tenant_id == tenant_id)
+        conv_stmt = conv_stmt.order_by(ConversationAssignment.assigned_at.desc()).limit(1)
+        assignment = (await db.execute(conv_stmt)).scalar_one_or_none()
+        if assignment is not None:
+            return assignment
+    if audit_id:
+        audit_stmt = select(ConversationAssignment).where(
+            ConversationAssignment.audit_id == audit_id
+        )
+        if tenant_id is not None:
+            audit_stmt = audit_stmt.where(ConversationAssignment.tenant_id == tenant_id)
+        audit_stmt = audit_stmt.order_by(ConversationAssignment.assigned_at.desc()).limit(1)
+        return (await db.execute(audit_stmt)).scalar_one_or_none()
+    return None
 
 
 def _effective_actor(identity: RoleContext, request: AnalystActionRequest) -> str:
@@ -179,11 +196,24 @@ def _effective_actor(identity: RoleContext, request: AnalystActionRequest) -> st
 
 
 def _ensure_assignment_access(identity: RoleContext, assignment: ConversationAssignment | None) -> None:
-    if assignment is None or identity.auth_type != "session":
+    """
+    Enforce object-level ownership for ANALYST sessions.
+
+    Explicit policy:
+    - ADMIN and AUDITOR roles may access any case (including unassigned cases) per RBAC.
+    - ANALYST sessions may only access cases explicitly assigned to themselves;
+      missing or unassigned cases are denied (403).
+    """
+    if identity.auth_type != "session":
         return
     if identity.has_any_role("ADMIN", "AUDITOR"):
         return
-    if assignment.assigned_to and assignment.assigned_to != identity.analyst_id:
+    if assignment is None or not assignment.assigned_to:
+        raise HTTPException(
+            status_code=403,
+            detail="Case is unassigned and cannot be accessed by this analyst.",
+        )
+    if assignment.assigned_to != identity.analyst_id:
         raise HTTPException(status_code=403, detail="Assignment is owned by another analyst.")
 
 
@@ -199,11 +229,12 @@ def _normalize_action(request: AnalystActionRequest) -> str:
 @router.post("/action", response_model=AnalystActionResponse)
 async def submit_analyst_action(
     request: AnalystActionRequest,
-    db: AsyncSession = Depends(get_db),
     identity: RoleContext = Depends(require_permission("decision:write")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """Record an analyst action and optional notes for an escalated case."""
     await _enforce_operator_rate_limit(identity, "analyst_action", write=True)
+    tenant_id = identity.tenant_id
     action = _normalize_action(request)
     if action not in VALID_ACTIONS:
         raise HTTPException(
@@ -212,29 +243,51 @@ async def submit_analyst_action(
         )
 
     assignment = None
-    if request.assignment_id and request.audit_id is None:
-        assignment_stmt = select(ConversationAssignment).where(ConversationAssignment.id == request.assignment_id)
+    audit_entry = None
+    if request.audit_id is not None:
+        audit_id = request.audit_id
+        stmt = select(AuditLog).where(AuditLog.audit_id == audit_id)
+        if tenant_id is not None:
+            stmt = stmt.where(AuditLog.tenant_id == tenant_id)
+        audit_entry = (await db.execute(stmt)).scalar_one_or_none()
+        if audit_entry is None:
+            raise HTTPException(status_code=404, detail=f"Audit ID '{audit_id}' not found")
+        if request.assignment_id:
+            assignment_stmt = select(ConversationAssignment).where(
+                ConversationAssignment.id == request.assignment_id
+            )
+            if tenant_id is not None:
+                assignment_stmt = assignment_stmt.where(ConversationAssignment.tenant_id == tenant_id)
+            assignment = (await db.execute(assignment_stmt)).scalar_one_or_none()
+            if assignment is None:
+                raise HTTPException(status_code=404, detail=f"Assignment ID '{request.assignment_id}' not found")
+            if assignment.audit_id != request.audit_id:
+                raise HTTPException(status_code=400, detail="assignment_id does not match audit_id.")
+        else:
+            assignment = await _find_assignment_for_case(
+                db,
+                conv_id=audit_entry.conv_id,
+                audit_id=audit_id,
+                tenant_id=tenant_id,
+            )
+    else:
+        if not request.assignment_id:
+            raise HTTPException(status_code=400, detail="Either audit_id or assignment_id is required.")
+        assignment_stmt = select(ConversationAssignment).where(
+            ConversationAssignment.id == request.assignment_id
+        )
+        if tenant_id is not None:
+            assignment_stmt = assignment_stmt.where(ConversationAssignment.tenant_id == tenant_id)
         assignment = (await db.execute(assignment_stmt)).scalar_one_or_none()
-        if assignment is None and request.audit_id is None:
+        if assignment is None:
             raise HTTPException(status_code=404, detail=f"Assignment ID '{request.assignment_id}' not found")
-
-    audit_id = request.audit_id or (assignment.audit_id if assignment else None)
-    if not audit_id:
-        raise HTTPException(status_code=400, detail="Either audit_id or assignment_id is required.")
-    if assignment is not None and request.audit_id is not None and assignment.audit_id != request.audit_id:
-        raise HTTPException(status_code=400, detail="assignment_id does not match audit_id.")
-
-    stmt = select(AuditLog).where(AuditLog.audit_id == audit_id)
-    result = await db.execute(stmt)
-    audit_entry = result.scalar_one_or_none()
-    if audit_entry is None:
-        raise HTTPException(status_code=404, detail=f"Audit ID '{audit_id}' not found")
-
-    if assignment is None and request.assignment_id:
-        assignment_stmt = select(ConversationAssignment).where(ConversationAssignment.id == request.assignment_id)
-        assignment = (await db.execute(assignment_stmt)).scalar_one_or_none()
-    if assignment is None:
-        assignment = await _find_assignment_for_audit(db, audit_id)
+        audit_id = assignment.audit_id
+        stmt = select(AuditLog).where(AuditLog.audit_id == audit_id)
+        if tenant_id is not None:
+            stmt = stmt.where(AuditLog.tenant_id == tenant_id)
+        audit_entry = (await db.execute(stmt)).scalar_one_or_none()
+        if audit_entry is None:
+            raise HTTPException(status_code=404, detail=f"Audit ID '{audit_id}' not found")
 
     _ensure_assignment_access(identity, assignment)
     note = request.comment or request.note
@@ -252,9 +305,12 @@ async def submit_analyst_action(
             decision=action,
             comment=note or "",
             is_false_positive=request.is_false_positive,
+            **filter_supported_kwargs(assignment_queue.mark_completed, tenant_id=tenant_id),
         )
 
+    effective_tenant_id = tenant_id or getattr(audit_entry, "tenant_id", None)
     action = AnalystAction(
+        tenant_id=effective_tenant_id,
         audit_id=audit_id,
         analyst_id=actor_id,
         action=action,
@@ -267,15 +323,8 @@ async def submit_analyst_action(
     audit_entry.analyst_id = actor_id
     if action.action in {"ALLOW", "OVERRIDE_ALLOW"} or request.is_false_positive:
         audit_entry.override_reason = note
-    await db.commit()
-
-    metric_collector.record_resolution(
-        actor_id,
-        resolution_ms=resolution_ms,
-        is_false_positive=request.is_false_positive,
-        is_override=action.action in {"ALLOW", "OVERRIDE_ALLOW"},
-    )
-    await siem_forwarder.forward_event(
+    await siem_forwarder.enqueue_outbox_event(
+        db,
         SIEMEvent(
             event_type="decision_logged",
             conversation_id=audit_entry.conv_id,
@@ -283,8 +332,19 @@ async def submit_analyst_action(
             signals=audit_entry.signals_triggered or [],
             analyst_action=action.action.lower(),
             severity="medium",
+            tenant_id=effective_tenant_id,
+            application_id=getattr(audit_entry, "application_id", None),
             extra={"audit_id": audit_id, "assignment_id": assignment.id if assignment else None},
-        )
+        ),
+    )
+    await db.commit()
+
+    metric_collector.record_resolution(
+        actor_id,
+        resolution_ms=resolution_ms,
+        is_false_positive=request.is_false_positive,
+        is_override=action.action in {"ALLOW", "OVERRIDE_ALLOW"},
+        tenant_id=effective_tenant_id,
     )
 
     return AnalystActionResponse(
@@ -300,23 +360,41 @@ async def submit_analyst_action(
 @router.post("/decision", response_model=AnalystActionResponse)
 async def submit_decision(
     request: AnalystActionRequest,
-    db: AsyncSession = Depends(get_db),
     identity: RoleContext = Depends(require_permission("decision:write")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """Alias for the richer Day 3 decision workflow."""
-    return await submit_analyst_action(request=request, db=db, identity=identity)
+    return await submit_analyst_action(request=request, identity=identity, db=db)
 
 
 @router.post("/bulk-action")
 async def bulk_action(
     request: AnalystBulkActionRequest,
-    db: AsyncSession = Depends(get_db),
     identity: RoleContext = Depends(require_permission("decision:write")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """Apply a single analyst action across multiple assignments."""
     await _enforce_operator_rate_limit(identity, "analyst_bulk_action", write=True)
+    tenant_id = identity.tenant_id
     if request.action not in VALID_ACTIONS:
         raise HTTPException(status_code=400, detail="Invalid bulk action.")
+
+    if not identity.has_any_role("ADMIN", "AUDITOR"):
+        stmt = select(ConversationAssignment).where(
+            ConversationAssignment.id.in_(request.assignment_ids)
+        )
+        if tenant_id is not None:
+            stmt = stmt.where(ConversationAssignment.tenant_id == tenant_id)
+        assignments = list((await db.execute(stmt)).scalars().all())
+        found_ids = {assignment.id for assignment in assignments}
+        missing_ids = [aid for aid in request.assignment_ids if aid not in found_ids]
+        if missing_ids:
+            raise HTTPException(
+                status_code=403,
+                detail="One or more assignments are missing or not owned by this analyst.",
+            )
+        for assignment in assignments:
+            _ensure_assignment_access(identity, assignment)
 
     updated = await assignment_queue.bulk_update(
         db,
@@ -325,10 +403,12 @@ async def bulk_action(
         decision=request.action,
         comment=request.comment,
         is_false_positive=request.is_false_positive,
+        **filter_supported_kwargs(assignment_queue.bulk_update, tenant_id=tenant_id),
     )
     for assignment in updated:
         db.add(
             AnalystAction(
+                tenant_id=tenant_id or getattr(assignment, "tenant_id", None),
                 audit_id=assignment.audit_id,
                 analyst_id=identity.analyst_id,
                 action=request.action,
@@ -345,24 +425,26 @@ async def bulk_action(
 async def reassign_case(
     assignment_id: str,
     new_analyst_id: str,
-    db: AsyncSession = Depends(get_db),
-    _: RoleContext = Depends(require_any_role("ADMIN")),
+    identity: RoleContext = Depends(require_any_role("ADMIN")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """Reassign a queued conversation to a different analyst."""
     assignment = await assignment_queue.reassign(
         db,
         assignment_id=assignment_id,
         new_analyst_id=new_analyst_id,
+        tenant_id=identity.tenant_id,
     )
     if assignment is None:
         raise HTTPException(status_code=404, detail="Assignment not found.")
+    await db.commit()
     return {"success": True, "assignment_id": assignment.id, "assigned_to": assignment.assigned_to}
 
 
 @router.get("/queue")
 async def get_analyst_queue(
-    db: AsyncSession = Depends(get_db),
     identity: RoleContext = Depends(require_permission("conversation:read")),
+    db: AsyncSession = Depends(get_tenant_db),
     min_score: float = Query(default=0.0, ge=0.0),
     stage: str | None = Query(default=None),
     conv_id: str | None = Query(default=None),
@@ -372,16 +454,21 @@ async def get_analyst_queue(
 ):
     """Return enriched pending analyst cases with optional filters."""
     await _enforce_operator_rate_limit(identity, "analyst_queue", write=False)
+    tenant_id = identity.tenant_id
 
     assignment_stmt = select(ConversationAssignment).order_by(
         ConversationAssignment.priority.desc(),
         ConversationAssignment.assigned_at.asc(),
     )
+    if tenant_id is not None:
+        assignment_stmt = assignment_stmt.where(ConversationAssignment.tenant_id == tenant_id)
     if conv_id:
         assignment_stmt = assignment_stmt.where(ConversationAssignment.conv_id == conv_id)
     if status:
         assignment_stmt = assignment_stmt.where(ConversationAssignment.status == status)
     if assigned_to:
+        if identity.auth_type == "session" and not identity.has_any_role("ADMIN", "AUDITOR") and assigned_to != identity.analyst_id:
+            raise HTTPException(status_code=403, detail="Cannot query another analyst's queue.")
         assignment_stmt = assignment_stmt.where(ConversationAssignment.assigned_to == assigned_to)
     elif identity.auth_type == "session" and not identity.has_any_role("ADMIN", "AUDITOR"):
         assignment_stmt = assignment_stmt.where(ConversationAssignment.assigned_to == identity.analyst_id)
@@ -390,10 +477,12 @@ async def get_analyst_queue(
     assignment_result = await db.execute(assignment_stmt)
     rows = list(assignment_result.scalars().all())
 
+    history_kwargs = filter_supported_kwargs(fetch_conversation_history, tenant_id=tenant_id)
+
     queue_items: list[dict[str, Any]] = []
     if rows and not hasattr(rows[0], "assigned_to"):
         for audit_row in rows:
-            history = await fetch_conversation_history(db, audit_row.conv_id)
+            history = await fetch_conversation_history(db, audit_row.conv_id, **history_kwargs)
             item = _build_operator_context(audit_row, history)
             if item["score"] < min_score:
                 continue
@@ -404,11 +493,13 @@ async def get_analyst_queue(
 
     for assignment in rows:
         audit_stmt = select(AuditLog).where(AuditLog.audit_id == assignment.audit_id)
+        if tenant_id is not None:
+            audit_stmt = audit_stmt.where(AuditLog.tenant_id == tenant_id)
         audit_result = await db.execute(audit_stmt)
         audit_row = audit_result.scalar_one_or_none()
         if audit_row is None:
             continue
-        history = await fetch_conversation_history(db, audit_row.conv_id)
+        history = await fetch_conversation_history(db, audit_row.conv_id, **history_kwargs)
         item = _build_operator_context(audit_row, history, assignment)
         if item["score"] < min_score:
             continue
@@ -416,10 +507,13 @@ async def get_analyst_queue(
             continue
         queue_items.append(item)
 
-    if queue_items:
+    if queue_items or (identity.auth_type == "session" and not identity.has_any_role("ADMIN", "AUDITOR")):
         return queue_items
 
-    actioned_subq = select(AnalystAction.audit_id).distinct().subquery()
+    actioned_subq = select(AnalystAction.audit_id).distinct()
+    if tenant_id is not None:
+        actioned_subq = actioned_subq.where(AnalystAction.tenant_id == tenant_id)
+    actioned_subq = actioned_subq.subquery()
     fallback_stmt = (
         select(AuditLog)
         .where(AuditLog.verdict.in_(("ESCALATE", "BLOCK")))
@@ -427,11 +521,13 @@ async def get_analyst_queue(
         .order_by(AuditLog.created_at.desc())
         .limit(limit)
     )
+    if tenant_id is not None:
+        fallback_stmt = fallback_stmt.where(AuditLog.tenant_id == tenant_id)
     if conv_id:
         fallback_stmt = fallback_stmt.where(AuditLog.conv_id == conv_id)
     fallback_result = await db.execute(fallback_stmt)
     for audit_row in fallback_result.scalars().all():
-        history = await fetch_conversation_history(db, audit_row.conv_id)
+        history = await fetch_conversation_history(db, audit_row.conv_id, **history_kwargs)
         item = _build_operator_context(audit_row, history)
         if item["score"] < min_score:
             continue
@@ -444,21 +540,33 @@ async def get_analyst_queue(
 @router.get("/case/{audit_id}")
 async def get_analyst_case(
     audit_id: str,
-    db: AsyncSession = Depends(get_db),
     identity: RoleContext = Depends(require_permission("conversation:read")),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """Fetch full analyst case context for a specific audit entry."""
     await _enforce_operator_rate_limit(identity, "analyst_case", write=False)
+    tenant_id = identity.tenant_id
     stmt = select(AuditLog).where(AuditLog.audit_id == audit_id)
+    if tenant_id is not None:
+        stmt = stmt.where(AuditLog.tenant_id == tenant_id)
     result = await db.execute(stmt)
     audit_entry = result.scalar_one_or_none()
     if audit_entry is None:
         raise HTTPException(status_code=404, detail=f"Audit ID '{audit_id}' not found")
 
-    assignment = await _find_assignment_for_audit(db, audit_id)
+    assignment = await _find_assignment_for_case(
+        db,
+        conv_id=audit_entry.conv_id,
+        audit_id=audit_id,
+        tenant_id=tenant_id,
+    )
     _ensure_assignment_access(identity, assignment)
 
-    history = await fetch_conversation_history(db, audit_entry.conv_id)
+    history = await fetch_conversation_history(
+        db,
+        audit_entry.conv_id,
+        **filter_supported_kwargs(fetch_conversation_history, tenant_id=tenant_id),
+    )
     operator_context = _build_operator_context(audit_entry, history, assignment)
 
     action_stmt = (
@@ -466,13 +574,19 @@ async def get_analyst_case(
         .where(AnalystAction.audit_id == audit_id)
         .order_by(AnalystAction.created_at.asc())
     )
+    if tenant_id is not None:
+        action_stmt = action_stmt.where(AnalystAction.tenant_id == tenant_id)
     action_result = await db.execute(action_stmt)
     actions = action_result.scalars().all()
 
     return {
         "audit": operator_context,
         "conversation": history,
-        "audit_trail": await get_audit_trail(db, audit_entry.conv_id),
+        "audit_trail": await get_audit_trail(
+            db,
+            audit_entry.conv_id,
+            **filter_supported_kwargs(get_audit_trail, tenant_id=tenant_id),
+        ),
         "assignment": {
             "id": assignment.id if assignment else None,
             "assigned_to": assignment.assigned_to if assignment else None,

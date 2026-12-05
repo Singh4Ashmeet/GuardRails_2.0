@@ -10,8 +10,28 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from backend.db.database import get_db
+from backend.middleware.rbac import build_role_context
 from backend.routers import analyst as analyst_router
 from backend.services.assignment_queue import assignment_queue
+from backend.services.redis_manager import redis_manager
+
+
+def _mock_analyst_session(monkeypatch, analyst_id: str = "analyst_day3"):
+    async def fake_validate_session(token):
+        return {"analyst_id": analyst_id, "tenant_id": "org_1", "email": f"{analyst_id}@demo.com", "principal_type": "human"}
+
+    async def fake_load_role_context_from_db(db, *, analyst_id=None, tenant_id=None, email=None, session_created_at=None):
+        return build_role_context(
+            analyst_id=analyst_id or "analyst_day3",
+            email=email or "analyst@demo.com",
+            roles=["ANALYST"],
+            auth_type="session",
+            tenant_id=tenant_id or "org_1",
+        )
+
+    monkeypatch.setattr(redis_manager, "validate_session", fake_validate_session)
+    monkeypatch.setattr("backend.middleware.auth._load_role_context_from_db", fake_load_role_context_from_db)
+    return {"x-session-token": f"{analyst_id}-session-token"}
 
 
 class FakeResult:
@@ -119,7 +139,8 @@ def test_analyst_queue_includes_assignment_fields(monkeypatch, client):
 
     monkeypatch.setattr(analyst_router, "fetch_conversation_history", fake_history)
 
-    response = client.get("/analyst/queue", headers={"x-api-key": "test-api-key"})
+    headers = _mock_analyst_session(monkeypatch)
+    response = client.get("/analyst/queue", headers=headers)
     body = response.json()
 
     assert response.status_code == 200
@@ -172,6 +193,7 @@ def test_submit_decision_marks_assignment_complete(monkeypatch, client):
     monkeypatch.setattr(assignment_queue, "mark_completed", fake_mark_completed)
     monkeypatch.setattr(analyst_router.siem_forwarder, "forward_event", fake_forward_event)
 
+    headers = _mock_analyst_session(monkeypatch, analyst_id="analyst_X")
     response = client.post(
         "/analyst/decision",
         json={
@@ -181,7 +203,7 @@ def test_submit_decision_marks_assignment_complete(monkeypatch, client):
             "action": "BLOCK",
             "comment": "Confirmed malicious escalation.",
         },
-        headers={"x-api-key": "test-api-key"},
+        headers=headers,
     )
     body = response.json()
 
@@ -248,6 +270,7 @@ def test_submit_decision_accepts_assignment_and_verdict_contract(monkeypatch, cl
     monkeypatch.setattr(assignment_queue, "mark_completed", fake_mark_completed)
     monkeypatch.setattr(analyst_router.siem_forwarder, "forward_event", fake_forward_event)
 
+    headers = _mock_analyst_session(monkeypatch, analyst_id="analyst_X")
     response = client.post(
         "/analyst/decision",
         json={
@@ -255,7 +278,7 @@ def test_submit_decision_accepts_assignment_and_verdict_contract(monkeypatch, cl
             "verdict": "ESCALATE",
             "comment": "Needs deeper review.",
         },
-        headers={"x-api-key": "test-api-key"},
+        headers=headers,
     )
     body = response.json()
 
@@ -266,7 +289,11 @@ def test_submit_decision_accepts_assignment_and_verdict_contract(monkeypatch, cl
 
 
 def test_bulk_action_endpoint(monkeypatch, client):
-    session = FakeSession()
+    owned_assignments = [
+        type("Assignment", (), {"id": "asg_1", "audit_id": "aud_1", "assigned_to": "analyst_day3"})(),
+        type("Assignment", (), {"id": "asg_2", "audit_id": "aud_2", "assigned_to": "analyst_day3"})(),
+    ]
+    session = FakeSession(execute_results=[owned_assignments])
     client.app.dependency_overrides[get_db] = override_db(session)
     updated = [
         type("Assignment", (), {"id": "asg_1", "audit_id": "aud_1"})(),
@@ -278,6 +305,7 @@ def test_bulk_action_endpoint(monkeypatch, client):
 
     monkeypatch.setattr(assignment_queue, "bulk_update", fake_bulk_update)
 
+    headers = _mock_analyst_session(monkeypatch)
     response = client.post(
         "/analyst/bulk-action",
         json={
@@ -285,7 +313,7 @@ def test_bulk_action_endpoint(monkeypatch, client):
             "action": "MONITOR",
             "comment": "Bulk triage complete.",
         },
-        headers={"x-api-key": "test-api-key"},
+        headers=headers,
     )
 
     assert response.status_code == 200

@@ -20,6 +20,7 @@ class CacheEntry:
 
     value: dict[str, Any]
     expires_at: float
+    tenant_id: str | None = None
 
 
 class AnalysisCache:
@@ -37,9 +38,13 @@ class AnalysisCache:
         user_id: str,
         normalized_message: str,
         history_fingerprint: str,
+        tenant_id: str | None = None,
+        application_id: str | None = None,
     ) -> str:
         """Build a stable cache key for an analysis request."""
         payload = {
+            "tenant_id": tenant_id or "",
+            "application_id": application_id or "",
             "conv_id": conv_id,
             "user_id": user_id,
             "message_sha256": hashlib.sha256(
@@ -59,16 +64,36 @@ class AnalysisCache:
         self._entries.move_to_end(key)
         return deepcopy(entry.value)
 
-    def set(self, key: str, value: dict[str, Any]) -> None:
+    def set(
+        self,
+        key: str,
+        value: dict[str, Any],
+        *,
+        tenant_id: str | None = None,
+    ) -> None:
         """Store an analysis payload in the cache."""
         self._evict_expired()
         self._entries[key] = CacheEntry(
             value=deepcopy(value),
             expires_at=time.monotonic() + self.ttl_seconds,
+            tenant_id=tenant_id,
         )
         self._entries.move_to_end(key)
         while len(self._entries) > self.max_entries:
             self._entries.popitem(last=False)
+
+    def clear_tenant(self, tenant_id: str) -> int:
+        """Remove only cache entries belonging to ``tenant_id``."""
+        if not tenant_id:
+            raise ValueError("tenant_id is required for tenant-scoped cache invalidation.")
+        keys = [
+            key
+            for key, entry in self._entries.items()
+            if entry.tenant_id == tenant_id
+        ]
+        for key in keys:
+            self._entries.pop(key, None)
+        return len(keys)
 
     def clear(self) -> None:
         """Reset the cache for tests or maintenance."""

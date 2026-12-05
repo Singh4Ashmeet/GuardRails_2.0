@@ -11,6 +11,7 @@ from sqlalchemy import case, func, select
 
 from backend.core.logging_utils import log_event
 from backend.core.metrics import runtime_metrics
+from backend.db.database import set_tenant_context
 from backend.db.models import AnalystAction, AuditLog
 from backend.services.metric_collector import metric_collector
 
@@ -25,7 +26,12 @@ def _percentile(sorted_values: list[int], percentile: float) -> int:
     return int(sorted_values[min(rank - 1, len(sorted_values) - 1)])
 
 
-async def collect_metrics_payload(session_factory) -> dict[str, object]:
+async def collect_metrics_payload(
+    session_factory,
+    *,
+    tenant_id: str | None = None,
+    application_id: str | None = None,
+) -> dict[str, object]:
     """Build the richer Day 2 metrics payload."""
     runtime_snapshot = runtime_metrics.snapshot()
     today_start = datetime.now(timezone.utc).replace(
@@ -58,12 +64,14 @@ async def collect_metrics_payload(session_factory) -> dict[str, object]:
             "feedback_candidates": runtime_snapshot.get("feedback_candidates", 0),
             "llm_provider_calls": runtime_snapshot.get("llm_provider_calls", {}),
         },
-        "dashboard": metric_collector.snapshot_dashboard(),
+        "dashboard": metric_collector.snapshot_dashboard(tenant_id=tenant_id),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
     try:
         async with session_factory() as session:
+            if tenant_id is not None:
+                await set_tenant_context(session, tenant_id)
             stmt = select(
                 func.count().label("total"),
                 func.count(case((AuditLog.verdict == "PASS", 1))).label("pass_count"),
@@ -71,11 +79,19 @@ async def collect_metrics_payload(session_factory) -> dict[str, object]:
                 func.count(case((AuditLog.verdict == "BLOCK", 1))).label("block_count"),
                 func.avg(AuditLog.latency_ms).label("avg_latency_ms"),
             ).where(AuditLog.created_at >= today_start)
+            if tenant_id:
+                stmt = stmt.where(AuditLog.tenant_id == tenant_id)
+            if application_id:
+                stmt = stmt.where(AuditLog.application_id == application_id)
 
             result = await session.execute(stmt)
             row = result.one()
 
             latency_stmt = select(AuditLog.latency_ms).where(AuditLog.created_at >= today_start)
+            if tenant_id:
+                latency_stmt = latency_stmt.where(AuditLog.tenant_id == tenant_id)
+            if application_id:
+                latency_stmt = latency_stmt.where(AuditLog.application_id == application_id)
             latency_result = await session.execute(latency_stmt)
             latencies = sorted(
                 int(value)
@@ -90,6 +106,10 @@ async def collect_metrics_payload(session_factory) -> dict[str, object]:
                 .where(AuditLog.verdict.in_(("ESCALATE", "BLOCK")))
                 .where(AuditLog.audit_id.notin_(select(actioned_subq.c.audit_id)))
             )
+            if tenant_id:
+                pending_stmt = pending_stmt.where(AuditLog.tenant_id == tenant_id)
+            if application_id:
+                pending_stmt = pending_stmt.where(AuditLog.application_id == application_id)
             pending_result = await session.execute(pending_stmt)
             pending = pending_result.scalar_one() or 0
 
@@ -103,6 +123,8 @@ async def collect_metrics_payload(session_factory) -> dict[str, object]:
                 ),
                 func.avg(AnalystAction.resolution_ms).label("avg_resolution_ms"),
             ).where(AnalystAction.created_at >= today_start)
+            if tenant_id:
+                analyst_stmt = analyst_stmt.where(AnalystAction.tenant_id == tenant_id)
             analyst_row = (await session.execute(analyst_stmt)).one()
 
             total = row.total or 0
@@ -136,7 +158,7 @@ async def collect_metrics_payload(session_factory) -> dict[str, object]:
                     if total_actions
                     else 0.0,
                     "avg_resolution_ms": round(analyst_row.avg_resolution_ms or 0, 1),
-                    "dashboard": metric_collector.snapshot_dashboard(),
+                    "dashboard": metric_collector.snapshot_dashboard(tenant_id=tenant_id),
                 }
             )
     except Exception as exc:

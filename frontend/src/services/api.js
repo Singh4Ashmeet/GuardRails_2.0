@@ -6,7 +6,7 @@ const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "";
 const API_PREFIX = import.meta.env.VITE_API_PREFIX ?? "/api";
 
 function getApiKey() {
-  return localStorage.getItem("guardaxis.apiKey") || import.meta.env.VITE_GUARDAXIS_API_KEY || "guardaxis-dev-key";
+  return localStorage.getItem("guardaxis.apiKey") || import.meta.env.VITE_GUARDAXIS_API_KEY || "";
 }
 
 export function getSessionToken() {
@@ -33,13 +33,17 @@ export async function apiRequest(path, { method = "GET", body, headers = {}, res
   const normalizedPath = path.startsWith("/api") ? path : `${API_PREFIX}${path}`;
   const requestHeaders = {
     ...BASE_HEADERS,
-    ...headers,
-    "x-api-key": getApiKey()
+    ...headers
   };
   const sessionToken = getSessionToken();
   if (sessionToken) {
     requestHeaders["x-session-token"] = sessionToken;
     requestHeaders.Authorization = `Bearer ${sessionToken}`;
+  } else {
+    const apiKey = getApiKey();
+    if (apiKey) {
+      requestHeaders["x-api-key"] = apiKey;
+    }
   }
 
   const response = await fetch(`${API_BASE_URL}${normalizedPath}`, {
@@ -49,6 +53,9 @@ export async function apiRequest(path, { method = "GET", body, headers = {}, res
   });
 
   if (!response.ok) {
+    if (response.status === 401 && sessionToken) {
+      clearSessionToken();
+    }
     const detail = await response.text();
     let message = detail || `Request failed: ${response.status}`;
     try {

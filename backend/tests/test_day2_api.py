@@ -60,6 +60,12 @@ class FakeSession:
     def add(self, obj):
         self.added.append(obj)
 
+    async def flush(self):
+        return None
+
+    async def refresh(self, obj):
+        return None
+
     async def commit(self):
         self.committed = True
 
@@ -307,7 +313,25 @@ def test_analyst_queue_enrichment(monkeypatch, client):
 
     monkeypatch.setattr(analyst_router, "fetch_conversation_history", fake_history)
 
-    response = client.get("/analyst/queue", headers={"x-api-key": "test-api-key"})
+    from backend.middleware.rbac import build_role_context
+    from backend.services.redis_manager import redis_manager
+
+    async def fake_validate_session(token):
+        return {"analyst_id": "analyst_q", "tenant_id": "org_1", "email": "analystq@demo.com", "principal_type": "human"}
+
+    async def fake_load_role_context_from_db(db, *, analyst_id=None, tenant_id=None, email=None, session_created_at=None):
+        return build_role_context(
+            analyst_id="analyst_q",
+            email="analystq@demo.com",
+            roles=["ANALYST"],
+            auth_type="session",
+            tenant_id=tenant_id or "org_1",
+        )
+
+    monkeypatch.setattr(redis_manager, "validate_session", fake_validate_session)
+    monkeypatch.setattr("backend.middleware.auth._load_role_context_from_db", fake_load_role_context_from_db)
+
+    response = client.get("/analyst/queue", headers={"x-session-token": "analyst-session"})
     body = response.json()
 
     assert response.status_code == 200

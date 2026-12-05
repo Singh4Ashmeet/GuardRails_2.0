@@ -13,20 +13,49 @@ from fastapi.responses import StreamingResponse
 
 from backend.core.logging_utils import log_event
 from backend.core.queue import alert_queue
-from backend.middleware.auth import require_operator_identity
+from backend.middleware.auth import require_human_operator_identity
+from backend.middleware.rbac import RoleContext, require_permission
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(dependencies=[Depends(require_operator_identity)])
+router = APIRouter(
+    dependencies=[
+        Depends(require_human_operator_identity),
+        Depends(require_permission("conversation:read")),
+    ]
+)
+
+
+def _is_alert_visible_to_operator(event: object, identity: RoleContext) -> bool:
+    """Enforce tenant isolation on SSE alerts; ANALYST sees only alerts assigned to themselves."""
+    if not isinstance(event, dict):
+        return False
+    if identity.tenant_id is not None and event.get("tenant_id") != identity.tenant_id:
+        return False
+    if identity.has_any_role("ADMIN", "AUDITOR"):
+        return True
+    return event.get("assigned_to") == identity.analyst_id
 
 
 @router.get("/alerts/stream")
-async def alerts_stream(request: Request):
+async def alerts_stream(
+    request: Request,
+    identity: RoleContext = Depends(require_human_operator_identity),
+):
     """Server-Sent Events stream for enriched GuardAxis alerts."""
+    headers = {
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        "Vary": "Origin",
+    }
+    origin = request.headers.get("origin")
+    if origin and origin in settings.cors_origins:
+        headers["Access-Control-Allow-Origin"] = origin
+        headers["Access-Control-Allow-Credentials"] = "true"
 
     async def event_generator():
-        log_event(logger, logging.INFO, "sse_client_connected")
+        log_event(logger, logging.INFO, "sse_client_connected", analyst_id=identity.analyst_id)
         try:
             while True:
                 if await request.is_disconnected():
@@ -38,6 +67,8 @@ async def alerts_stream(request: Request):
                         alert_queue.get(),
                         timeout=float(settings.ALERT_STREAM_HEARTBEAT_SECONDS),
                     )
+                    if not _is_alert_visible_to_operator(event, identity):
+                        continue
                     yield f"data: {json.dumps(event)}\n\n"
                 except asyncio.TimeoutError:
                     heartbeat = {
@@ -58,9 +89,5 @@ async def alerts_stream(request: Request):
     return StreamingResponse(
         event_generator(),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-            "Access-Control-Allow-Origin": "*",
-        },
+        headers=headers,
     )

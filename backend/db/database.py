@@ -2,10 +2,14 @@
 GuardAxis database connection and session management.
 Uses SQLAlchemy 2.0 async engine with SQLite by default.
 """
+from contextlib import asynccontextmanager
 from pathlib import Path
+import inspect as py_inspect
 import logging
-from typing import AsyncGenerator
+import re
+from typing import AsyncGenerator, AsyncIterator
 
+from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import event, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
@@ -62,6 +66,42 @@ async_session_factory = async_sessionmaker(
 Base = declarative_base()
 
 
+_TENANT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def validate_tenant_id(tenant_id: str | None) -> str:
+    """Validate and return a tenant_id safe for PostgreSQL transaction-local binding."""
+    if not isinstance(tenant_id, str) or not _TENANT_ID_RE.match(tenant_id):
+        raise ValueError("Missing or malformed tenant_id.")
+    return tenant_id
+
+
+async def set_tenant_context(session: AsyncSession, tenant_id: str) -> str:
+    """Bind transaction-local app.current_tenant_id inside the active transaction."""
+    validated = validate_tenant_id(tenant_id)
+    bind = session.get_bind() if hasattr(session, "get_bind") else None
+    if bind is not None and bind.dialect.name == "postgresql":
+        await session.execute(
+            text("SELECT pg_catalog.set_config('app.current_tenant_id', :tenant_id, true)"),
+            {"tenant_id": validated},
+        )
+    return validated
+
+
+@asynccontextmanager
+async def tenant_session(
+    tenant_id: str,
+    session_factory=None,
+) -> AsyncIterator[AsyncSession]:
+    """Open an explicit tenant-scoped transaction for background/metrics/CLI callers."""
+    validated = validate_tenant_id(tenant_id)
+    factory = session_factory or async_session_factory
+    async with factory() as session:
+        async with session.begin():
+            await set_tenant_context(session, validated)
+            yield session
+
+
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI dependency that yields an async database session."""
     async with async_session_factory() as session:
@@ -72,6 +112,40 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
             raise
         finally:
             await session.close()
+
+
+def filter_supported_kwargs(func, /, **kwargs):
+    """Return only keyword arguments accepted by ``func`` (supports test monkeypatches)."""
+    try:
+        params = py_inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return kwargs
+    if any(p.kind == py_inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    return {key: value for key, value in kwargs.items() if key in params}
+
+
+async def get_tenant_db(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> AsyncSession:
+    """FastAPI dependency ensuring an active transaction-local tenant context."""
+    identity = getattr(request.state, "identity", None)
+    tenant_id = (
+        getattr(identity, "tenant_id", None)
+        if identity is not None
+        else getattr(request.state, "tenant_id", None)
+    )
+    bind = db.get_bind() if hasattr(db, "get_bind") else None
+    dialect_name = getattr(getattr(bind, "dialect", None), "name", None)
+    if tenant_id:
+        await set_tenant_context(db, str(tenant_id))
+    elif dialect_name == "postgresql":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tenant context is required for this operation.",
+        )
+    return db
 
 
 async def init_db():

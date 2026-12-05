@@ -8,10 +8,11 @@ import logging
 from typing import Any
 
 from fastapi import Request, Response
+from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from backend.core.logging_utils import log_event
-from backend.core.security_envelope import SecurityEnvelope
+from backend.core.security_envelope import SecurityEnvelope, SecurityEnvelopeError
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -20,13 +21,21 @@ logger = logging.getLogger(__name__)
 class EncryptionMiddleware(BaseHTTPMiddleware):
     """Seal operator JSON payloads when explicitly requested by the client."""
 
-    def __init__(self, app) -> None:
-        super().__init__(app)
-        self.envelope = SecurityEnvelope(settings.ENCRYPTION_SECRET)
+    def _get_envelope(self) -> SecurityEnvelope:
+        secret = settings.ENCRYPTION_SECRET
+        if not secret.strip():
+            raise ValueError("ENCRYPTION_SECRET must be configured when response encryption is enabled.")
+        return SecurityEnvelope(secret, purpose="http-middleware")
 
     async def dispatch(self, request: Request, call_next) -> Response:
         if settings.ENABLE_RESPONSE_ENCRYPTION and request.headers.get("x-encrypted-body") == "true":
-            request = await self._decrypt_request(request)
+            try:
+                request = await self._decrypt_request(request)
+            except (SecurityEnvelopeError, json.JSONDecodeError, UnicodeDecodeError):
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "Invalid or unauthorized encrypted request envelope."},
+                )
 
         response = await call_next(request)
         if not settings.ENABLE_RESPONSE_ENCRYPTION:
@@ -44,7 +53,7 @@ class EncryptionMiddleware(BaseHTTPMiddleware):
             return request
 
         envelope = json.loads(body.decode("utf-8"))
-        decrypted = self.envelope.open_bytes(envelope)
+        decrypted = self._get_envelope().open_bytes(envelope)
 
         async def receive() -> dict[str, Any]:
             return {
@@ -54,6 +63,7 @@ class EncryptionMiddleware(BaseHTTPMiddleware):
             }
 
         request._receive = receive  # type: ignore[attr-defined]
+        request._body = decrypted  # type: ignore[attr-defined]
         log_event(logger, logging.INFO, "request_decrypted")
         return request
 
@@ -68,7 +78,7 @@ class EncryptionMiddleware(BaseHTTPMiddleware):
         if not body:
             return response
 
-        sealed = self.envelope.seal_bytes(
+        sealed = self._get_envelope().seal_bytes(
             body,
             aad={"path": request.url.path, "status_code": response.status_code},
         )

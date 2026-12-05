@@ -1,37 +1,93 @@
-# GuardAxis Day 3
+# GuardAxis
 
-GuardAxis is an AI-powered social engineering defense layer for banking chatbots. Day 3 turns the Day 2 backend into a pilot-ready operator platform with a React analyst console, session-aware RBAC, analyst assignments, compliance exports, Redis-backed session fallbacks, richer metrics, SIEM forwarding hooks, and a safer LLM circuit breaker.
+**Security and resilience infrastructure for AI applications.**
 
-## What Changed
+GuardAxis combines a centralized platform for threat detection, policy enforcement, investigation, and resilient operations with a **planned** developer-integrated AI security middleware SDK.
 
-- Real-time operator console in [`frontend`](C:\Users\Ashmeet Singh AI\OneDrive\Desktop\GUARD-AXIS\frontend)
-- Session login flow plus RBAC for `ADMIN`, `ANALYST`, and `AUDITOR`
-- Conversation assignment queue with bulk decision support
-- Compliance exports:
-  - PDF audit report
-  - sealed evidence export
-- Day 3 services:
-  - Redis manager with in-memory fallback
-  - LLM circuit breaker
-  - SIEM forwarder
-  - Prometheus-style metrics output
-- New backend routes:
-  - `/auth/*`
-  - `/admin/*`
-  - enhanced `/analyst/*`
-  - enhanced `/metrics`
+---
 
-## Local Startup
+## Why GuardAxis Exists
 
-### Backend
+AI-powered applications—chatbots, RAG pipelines, and tool-using agents—face threats that traditional WAFs and IAM systems do not address: prompt injection, multi-turn social engineering, sensitive data exfiltration, and unsafe tool invocation. At the same time, security controls must not become a single point of failure when an LLM provider, cache, or external integration degrades.
+
+GuardAxis separates **local deterministic enforcement** from **centralized security operations**, ensuring applications fail closed on security-critical paths and degrade gracefully on noncritical dependencies.
+
+---
+
+## Core Capabilities
+
+- **Deterministic + LLM-Assisted Threat Detection:** Multi-stage pipeline combining PII tokenization (`Preprocessor`), regex/programmatic social-engineering signals (`SignalExtractor`), deterministic hard rules (`PolicyEngine`), multi-turn risk progression (`ConversationAnalyzer`), and circuit-broken LLM classification (`LLMClassifier`).
+- **Hardened Identity & Access Control:** Argon2id password authentication (`pwdlib[argon2]`), strict human vs. machine (`x-api-key`) principal separation, SHA-256-hashed session tokens with fail-closed Redis handling, canonical role validation (`ADMIN`, `ANALYST`, `AUDITOR`), and last-active-administrator protection (`pg_advisory_xact_lock` across PostgreSQL processes; process-local `asyncio.Lock` for single-process SQLite).
+- **Tamper-Evident Audit & Compliance Exports:** Hash-chained `audit_log` and `audit_events` records, PDF audit reports (`reportlab`), and AES-256-GCM sealed conversation evidence artifacts (`SecurityEnvelope`).
+- **Operator Triage & Observability:** Assignment queue, live SSE alert stream (`/alerts/stream`), Splunk HEC / Syslog forwarding (`SIEMForwarder`), and JSON/Prometheus metrics.
+
+---
+
+## Architecture: Middleware + Platform
+
+```mermaid
+flowchart LR
+    App["AI Application / Agent"] --> MW["GuardAxis Middleware SDK (Planned)"]
+    MW -->|Local Policy & Signal Check| Decision["ALLOW / BLOCK / FLAG / REQUIRE_REVIEW"]
+    MW -->|Async Security Events| API["GuardAxis Platform API (FastAPI)"]
+    API --> Pipe["Detection & Guardrail Pipeline"]
+    Pipe --> DB["PostgreSQL / SQLite (Audit & Assignments)"]
+    API --> Redis["Redis (Hashed Sessions & Rate Limits)"]
+    Pipe -->|Circuit Breaker| LLM["Local / External LLM (Ollama)"]
+    API --> SIEM["SIEM / Webhooks (Splunk HEC / Syslog)"]
+    API --> UI["Protected Operator Console (React)"]
+```
+
+---
+
+## Target Integrations & Use Cases
+
+- **Use cases:** Banking/fintech conversational assistants, enterprise RAG systems, customer support bots, and tool-calling AI agents.
+- **Integrations:** Splunk HEC, Syslog, Ollama (local LLM inference), PostgreSQL (`asyncpg`), Redis, and Prometheus-compatible scraping.
+
+---
+
+## Implementation Status
+
+### Implemented in Repository
+- **Platform API & Pipeline:** FastAPI backend (`backend/main.py`), detection & guardrail pipeline (`backend/pipeline/`: `Preprocessor`, `SignalExtractor`, `PolicyEngine`, `ConversationAnalyzer`, `LLMClassifier`, `DecisionAggregator`, `RiskTaxonomy`, `OutputGuardrails`), hash-chained tamper-evident audit logs, assignment queue, PDF & AES-256-GCM sealed evidence exports, and SIEM forwarder.
+- **Security & Identity Foundation (Phases 0.1–1.1.3):** Reconstructed `config/settings.py`, `config/rules.yaml`, `config/signals.yaml`, Alembic migration chain (`0001_baseline_schema` → `0002_phase1_1_auth_hardening`), Argon2id passwords, human/machine principal separation, SHA-256 session tokens, fail-closed Redis error handling, constant-time API-key checks, and last-admin serialization (`pg_advisory_xact_lock` for multi-worker PostgreSQL; process-local `asyncio.Lock` for single-process SQLite only).
+- **Operator Console:** React + Redux Toolkit + Tailwind CSS frontend (`frontend/`) with login, alert list, conversation viewer, analyst decision panel, metrics dashboard, and compliance export controls.
+
+### In Progress / Planned (See [docs/PRD.md](docs/PRD.md))
+- **Phase 1.2+:** Granular endpoint-by-endpoint RBAC audit, multi-tenant `Organization` / `Application` isolation, and rules YAML schema validation on admin updates.
+- **Phase 2–3:** Failure Policy Registry, durable dead-letter event queues, and the standalone **GuardAxis Python Middleware SDK** (planned, not yet implemented).
+- **Phase 4–7:** Tool-call inspection, public marketing website, and production readiness hardening.
+- **Technical Requirements Document (TRD):** Forthcoming (not yet available).
+
+---
+
+## Technology Stack
+
+- **Backend:** Python 3.11, FastAPI `0.111.0`, SQLAlchemy `2.0.30` (async), Alembic `1.13.1`+, Pydantic v2 / `pydantic-settings`, `pwdlib[argon2]`, `cryptography`, `redis`, `httpx`, `reportlab`, `prometheus-client`.
+- **Database & Cache:** PostgreSQL (`asyncpg`) for multi-worker production; SQLite (`aiosqlite`) for single-process local development; Redis for session and rate-limit state.
+- **Frontend:** React `18.3.1`, Redux Toolkit, Tailwind CSS, Recharts, Vite `5.2.10` (`frontend/package.json`).
+
+---
+
+## Installation & Development Setup
+
+### Prerequisites
+- Python **3.11** (verified runtime for pinned FastAPI/Starlette compatibility)
+- Node.js & npm (for `frontend/`)
+- Optional: PostgreSQL and Redis for production-like testing
+
+### Backend Setup
 
 ```bash
-python -m venv venv311
+py -3.11 -m venv venv311
 venv311\Scripts\pip install -r requirements.txt
+venv311\Scripts\alembic upgrade head
+venv311\Scripts\python -m backend.security.provisioning --email admin@guardaxis.local --role ADMIN
 venv311\Scripts\uvicorn backend.main:app --reload
 ```
 
-### Frontend
+### Frontend Setup
 
 ```bash
 cd frontend
@@ -39,61 +95,54 @@ npm install
 npm run dev
 ```
 
-### Docker Compose
+*(Production build: `npm run build` inside `frontend/`.)*
+
+---
+
+## Configuration
+
+Configuration is managed via [config/settings.py](config/settings.py) using environment variables or a local `.env` file. Security-sensitive defaults fail closed:
+
+- `API_KEYS` / `DEV_API_KEY`: empty by default (machine routes reject requests until configured).
+- `ALLOW_LOCAL_TEST_BYPASS` / `AUTO_BOOTSTRAP_ANALYSTS`: `false` by default (forbidden in non-local environments).
+- `DATABASE_URL`: defaults to a local temp SQLite database for single-process development; set `postgresql+asyncpg://...` for multi-worker deployments.
+- `REDIS_DSN`: defaults to `redis://localhost:6379/0`; configured Redis outages fail closed with HTTP `503`.
+- `ENCRYPTION_SECRET` / `EXPORT_ENCRYPTION_SECRET`: required via environment in non-local environments (no static fallback keys).
+
+---
+
+## Testing
+
+Run the backend test suite and check migration head using Python 3.11:
 
 ```bash
-docker compose up --build
+py -3.11 -m pytest backend/tests -q
+py -3.11 -m alembic heads
 ```
 
-Services:
+*(Note: Frontend `npm run build` requires running `npm install` in `frontend/` first.)*
 
-- Backend: `http://localhost:8000`
-- Frontend: `http://localhost:5173`
-- SQLite DB file: created automatically under your local temp directory in `GuardAxis/guardaxis.sqlite3`
-- Redis: `localhost:6379`
+---
 
-Local runs no longer require Postgres.
+## Documentation
 
-## Console Workflow
+- **Product Vision & PRD:** [docs/PRD.md](docs/PRD.md)
+- **Technical Requirements Document (TRD):** Forthcoming
+- **Deployment Guide:** [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+- **Operations Runbook:** [docs/OPERATIONS.md](docs/OPERATIONS.md)
+- **Troubleshooting Guide:** [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
+- **Demo Script:** [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md)
 
-1. Open the console and create a session with an operator email.
-2. Review live alerts from `/alerts/stream`.
-3. Open a conversation to inspect signals, rules, and reasoning trace.
-4. Submit `ALLOW`, `ESCALATE_FURTHER`, or `BLOCK` from the analyst panel.
-5. Generate PDF or sealed evidence exports from the compliance module.
+---
 
-## Security Notes
+## Security Reporting
 
-- `/analyze` remains API-key protected and deterministic on hard blocks.
-- Operator endpoints accept either a session token or the existing machine API key.
-- Response sealing is opt-in through `x-guardaxis-encrypt`.
-- Redis is optional at runtime; the platform fails soft to in-memory session and queue storage.
+To report a security vulnerability or licensing inquiry, contact the project owner through the official channels published on the repository (`Singh4Ashmeet/GuardRails_2.0`). Do not open public issues with exploit details, credentials, or sensitive payloads.
 
-## Tests
+---
 
-Backend tests:
+## License & Copyright
 
-```bash
-venv311\Scripts\pytest backend\tests -q
-```
+Copyright (c) 2026 Ashmeet Singh. All rights reserved.
 
-Day 3 adds tests for:
-
-- operator session/RBAC behavior
-- assignment workflow
-- compliance export generation
-- LLM circuit breaker behavior
-- `/api` endpoint contract compatibility
-
-Current verification:
-
-- Backend: `51 passed, 1 warning`
-- Frontend: `npm run build` succeeds
-- Frontend audit: `0 vulnerabilities`
-
-## Additional Runbooks
-
-- Deployment: [`docs/DEPLOYMENT.md`](C:\Users\Ashmeet Singh AI\OneDrive\Desktop\GUARD-AXIS\docs\DEPLOYMENT.md)
-- Operations: [`docs/OPERATIONS.md`](C:\Users\Ashmeet Singh AI\OneDrive\Desktop\GUARD-AXIS\docs\OPERATIONS.md)
-- Troubleshooting: [`docs/TROUBLESHOOTING.md`](C:\Users\Ashmeet Singh AI\OneDrive\Desktop\GUARD-AXIS\docs\TROUBLESHOOTING.md)
-- Demo script: [`docs/DEMO_SCRIPT.md`](C:\Users\Ashmeet Singh AI\OneDrive\Desktop\GUARD-AXIS\docs\DEMO_SCRIPT.md)
+GuardAxis is proprietary software owned by Ashmeet Singh. See [LICENSE](LICENSE) for full terms. Third-party dependencies remain subject to their respective open-source licenses.

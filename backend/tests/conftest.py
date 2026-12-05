@@ -48,6 +48,7 @@ def reset_day2_state(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, N
     metric_collector.reset()
     llm_circuit_breaker.reset()
     redis_manager.reset_memory()
+    monkeypatch.setattr(redis_manager, "_client", None)
     _drain_alert_queue()
 
     async def noop_init_db() -> None:
@@ -62,6 +63,7 @@ def reset_day2_state(monkeypatch: pytest.MonkeyPatch) -> Generator[None, None, N
     metric_collector.reset()
     llm_circuit_breaker.reset()
     redis_manager.reset_memory()
+    monkeypatch.setattr(redis_manager, "_client", None)
     _drain_alert_queue()
 
     for key, value in original_settings.items():

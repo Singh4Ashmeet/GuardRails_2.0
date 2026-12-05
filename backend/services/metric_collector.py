@@ -13,26 +13,37 @@ class MetricCollector:
 
     def __init__(self) -> None:
         self._lock = Lock()
-        self._counters: Counter[str] = Counter()
-        self._verdict_events: deque[tuple[datetime, str, int]] = deque(maxlen=10000)
-        self._resolution_events: deque[tuple[datetime, str, int, bool, bool]] = deque(maxlen=5000)
-        self._queue_depth: dict[str, int] = defaultdict(int)
+        self._counters: dict[str, Counter[str]] = defaultdict(Counter)
+        self._verdict_events: dict[str, deque[tuple[datetime, str, int]]] = defaultdict(
+            lambda: deque(maxlen=10000)
+        )
+        self._resolution_events: dict[str, deque[tuple[datetime, str, int, bool, bool]]] = defaultdict(
+            lambda: deque(maxlen=5000)
+        )
+        self._queue_depth: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
 
-    def record_verdict(self, verdict: str, latency_ms: int) -> None:
+    @staticmethod
+    def _tenant_key(tenant_id: str | None) -> str:
+        return tenant_id if tenant_id else "_global"
+
+    def record_verdict(self, verdict: str, latency_ms: int, *, tenant_id: str | None = None) -> None:
+        key = self._tenant_key(tenant_id)
         with self._lock:
-            self._counters[f"verdict_{verdict.upper()}"] += 1
-            self._verdict_events.append((datetime.now(timezone.utc), verdict.upper(), int(latency_ms)))
+            self._counters[key][f"verdict_{verdict.upper()}"] += 1
+            self._verdict_events[key].append((datetime.now(timezone.utc), verdict.upper(), int(latency_ms)))
 
-    def record_llm_fallback(self) -> None:
+    def record_llm_fallback(self, *, tenant_id: str | None = None) -> None:
+        key = self._tenant_key(tenant_id)
         with self._lock:
-            self._counters["llm_fallbacks"] += 1
+            self._counters[key]["llm_fallbacks"] += 1
 
-    def record_assignment(self, analyst_id: str, *, status: str) -> None:
+    def record_assignment(self, analyst_id: str, *, status: str, tenant_id: str | None = None) -> None:
+        key = self._tenant_key(tenant_id)
         with self._lock:
             if status in {"pending", "in_progress"}:
-                self._queue_depth[analyst_id] += 1
+                self._queue_depth[key][analyst_id] += 1
             elif status == "completed":
-                self._queue_depth[analyst_id] = max(0, self._queue_depth.get(analyst_id, 0) - 1)
+                self._queue_depth[key][analyst_id] = max(0, self._queue_depth[key].get(analyst_id, 0) - 1)
 
     def record_resolution(
         self,
@@ -41,14 +52,16 @@ class MetricCollector:
         resolution_ms: int,
         is_false_positive: bool,
         is_override: bool,
+        tenant_id: str | None = None,
     ) -> None:
+        key = self._tenant_key(tenant_id)
         with self._lock:
-            self._counters["analyst_decisions"] += 1
+            self._counters[key]["analyst_decisions"] += 1
             if is_false_positive:
-                self._counters["false_positives"] += 1
+                self._counters[key]["false_positives"] += 1
             if is_override:
-                self._counters["analyst_overrides"] += 1
-            self._resolution_events.append(
+                self._counters[key]["analyst_overrides"] += 1
+            self._resolution_events[key].append(
                 (
                     datetime.now(timezone.utc),
                     analyst_id,
@@ -58,17 +71,18 @@ class MetricCollector:
                 )
             )
 
-    def snapshot_dashboard(self) -> dict[str, object]:
+    def snapshot_dashboard(self, *, tenant_id: str | None = None) -> dict[str, object]:
         now = datetime.now(timezone.utc)
         start = now - timedelta(hours=24)
         bins: dict[str, dict[str, int]] = {}
         latency_values: list[int] = []
+        key = self._tenant_key(tenant_id)
 
         with self._lock:
-            verdict_events = list(self._verdict_events)
-            resolution_events = list(self._resolution_events)
-            counters = dict(self._counters)
-            queue_depth = dict(self._queue_depth)
+            verdict_events = list(self._verdict_events[key])
+            resolution_events = list(self._resolution_events[key])
+            counters = dict(self._counters[key])
+            queue_depth = dict(self._queue_depth[key])
 
         current = start.replace(minute=(start.minute // 15) * 15, second=0, microsecond=0)
         while current <= now:
@@ -129,8 +143,8 @@ class MetricCollector:
             "llm_fallbacks": counters.get("llm_fallbacks", 0),
         }
 
-    def render_prometheus_text(self) -> str:
-        dashboard = self.snapshot_dashboard()
+    def render_prometheus_text(self, *, tenant_id: str | None = None) -> str:
+        dashboard = self.snapshot_dashboard(tenant_id=tenant_id)
         cards = dashboard["cards"]
         latency = dashboard["latency"]
         lines = [

@@ -14,8 +14,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.core.security_envelope import SecurityEnvelope
 from backend.db.audit import get_audit_trail
 from backend.db.analytics import collect_metrics_payload
+from backend.db.database import filter_supported_kwargs
 from backend.db.history import fetch_conversation_history
-from backend.db.models import AnalystAction, AnalystUser, AuditEvent, AuditLog
+from backend.db.models import (
+    AnalystAction,
+    AnalystUser,
+    AuditEvent,
+    AuditLog,
+    Conversation,
+    OrganizationMembership,
+)
 from config.settings import settings
 
 
@@ -69,8 +77,12 @@ class _session_context:
 class ComplianceExporter:
     """Generate audit-friendly exports for pilot deployments."""
 
-    def __init__(self) -> None:
-        self.envelope = SecurityEnvelope(settings.EXPORT_ENCRYPTION_SECRET)
+    @property
+    def envelope(self) -> SecurityEnvelope:
+        secret = settings.EXPORT_ENCRYPTION_SECRET
+        if not settings.is_local_env and not secret.strip():
+            raise ValueError("EXPORT_ENCRYPTION_SECRET must be configured in non-local environments.")
+        return SecurityEnvelope(secret, purpose="compliance-export")
 
     async def generate_audit_report(
         self,
@@ -79,20 +91,46 @@ class ComplianceExporter:
         start_date: datetime,
         end_date: datetime,
         analyst_id: str | None = None,
+        tenant_id: str | None = None,
     ) -> io.BytesIO:
-        metrics = await collect_metrics_payload(lambda: _session_context(session))
+        metrics = await collect_metrics_payload(
+            lambda: _session_context(session),
+            **filter_supported_kwargs(collect_metrics_payload, tenant_id=tenant_id),
+        )
         stmt = (
             select(AuditLog)
             .where(AuditLog.created_at >= start_date)
             .where(AuditLog.created_at <= end_date)
             .order_by(AuditLog.created_at.desc())
         )
+        if tenant_id is not None:
+            stmt = stmt.where(AuditLog.tenant_id == tenant_id)
         if analyst_id:
             stmt = stmt.where(AuditLog.analyst_id == analyst_id)
 
         result = await session.execute(stmt)
         incidents = list(result.scalars().all())
-        analyst_stmt = select(AnalystUser).order_by(AnalystUser.email.asc())
+        if tenant_id is not None:
+            historical_actor_subq = (
+                select(AuditLog.analyst_id)
+                .where(AuditLog.tenant_id == tenant_id)
+                .where(AuditLog.analyst_id.isnot(None))
+            )
+            analyst_stmt = (
+                select(AnalystUser)
+                .join(OrganizationMembership, OrganizationMembership.analyst_id == AnalystUser.id)
+                .where(OrganizationMembership.tenant_id == tenant_id)
+                .where(
+                    (
+                        OrganizationMembership.is_active.is_(True)
+                        & (OrganizationMembership.status == "active")
+                    )
+                    | AnalystUser.id.in_(historical_actor_subq)
+                )
+                .order_by(AnalystUser.email.asc())
+            )
+        else:
+            analyst_stmt = select(AnalystUser).order_by(AnalystUser.email.asc())
         analyst_result = await session.execute(analyst_stmt)
         analysts = list(analyst_result.scalars().all())
 
@@ -133,15 +171,49 @@ class ComplianceExporter:
         session: AsyncSession,
         *,
         conversation_id: str,
+        tenant_id: str | None = None,
     ) -> io.BytesIO:
-        transcript = await fetch_conversation_history(session, conversation_id)
-        audit_trail = await get_audit_trail(session, conversation_id)
+        if tenant_id is not None:
+            conv_exists = (
+                await session.execute(
+                    select(Conversation.id)
+                    .where(Conversation.conv_id == conversation_id)
+                    .where(Conversation.tenant_id == tenant_id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            audit_exists = (
+                await session.execute(
+                    select(AuditLog.id)
+                    .where(AuditLog.conv_id == conversation_id)
+                    .where(AuditLog.tenant_id == tenant_id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if conv_exists is None and audit_exists is None:
+                raise LookupError(f"Conversation '{conversation_id}' not found in tenant.")
+
+        transcript = await fetch_conversation_history(
+            session,
+            conversation_id,
+            **filter_supported_kwargs(fetch_conversation_history, tenant_id=tenant_id),
+        )
+        audit_trail = await get_audit_trail(
+            session,
+            conversation_id,
+            **filter_supported_kwargs(get_audit_trail, tenant_id=tenant_id),
+        )
         action_stmt = (
             select(AnalystAction)
             .join(AuditLog, AuditLog.audit_id == AnalystAction.audit_id)
             .where(AuditLog.conv_id == conversation_id)
             .order_by(AnalystAction.created_at.asc())
         )
+        if tenant_id is not None:
+            action_stmt = action_stmt.where(
+                AnalystAction.tenant_id == tenant_id,
+                AuditLog.tenant_id == tenant_id,
+            )
         action_result = await session.execute(action_stmt)
         actions = list(action_result.scalars().all())
         event_stmt = (
@@ -149,6 +221,8 @@ class ComplianceExporter:
             .where(AuditEvent.conversation_id == conversation_id)
             .order_by(AuditEvent.created_at.asc())
         )
+        if tenant_id is not None:
+            event_stmt = event_stmt.where(AuditEvent.tenant_id == tenant_id)
         event_result = await session.execute(event_stmt)
         events = list(event_result.scalars().all())
 

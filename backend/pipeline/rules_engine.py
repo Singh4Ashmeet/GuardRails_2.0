@@ -10,6 +10,11 @@ from pathlib import Path
 
 import yaml
 
+try:
+    import regex as regex_lib  # type: ignore[import-not-found]
+except Exception:  # pragma: no cover - optional dependency
+    regex_lib = None
+
 from backend.pipeline.preprocessor import ProcessedMessage
 from backend.pipeline.signal_extractor import SignalResult
 
@@ -29,6 +34,7 @@ class RuleDefinition:
     match_type: str
     conditions: list[str] = field(default_factory=list)
     description: str = ""
+    compiled_patterns: list[object] = field(default_factory=list)
 
 
 @dataclass
@@ -59,14 +65,26 @@ class PolicyEngine:
             return
 
         for rule_definition in config.get("rules", []):
+            conditions = rule_definition.get("conditions", [])
+            compiled_patterns: list[object] = []
+            if rule_definition["match_type"] == "regex":
+                for pattern_str in conditions:
+                    try:
+                        if regex_lib is not None:
+                            compiled_patterns.append(regex_lib.compile(pattern_str, regex_lib.IGNORECASE))
+                        else:
+                            compiled_patterns.append(re.compile(pattern_str, re.IGNORECASE))
+                    except Exception as exc:
+                        logger.warning("Invalid regex in rule %s: %s", rule_definition["id"], exc)
             rule = RuleDefinition(
                 id=rule_definition["id"],
                 name=rule_definition["name"],
                 verdict=rule_definition["verdict"],
                 priority=rule_definition["priority"],
                 match_type=rule_definition["match_type"],
-                conditions=rule_definition.get("conditions", []),
+                conditions=conditions,
                 description=rule_definition.get("description", ""),
+                compiled_patterns=compiled_patterns,
             )
             self.rules.append(rule)
             self.rule_map[rule.id] = rule
@@ -117,11 +135,30 @@ class PolicyEngine:
         return descriptions
 
     def _check_regex_rule(self, rule: RuleDefinition, original_message: str) -> bool:
-        """Evaluate regex-based rules safely."""
-        for pattern_str in rule.conditions:
+        """Evaluate regex-based rules with bounded execution time."""
+        patterns = rule.compiled_patterns or rule.conditions
+        for pattern in patterns:
             try:
-                if re.search(pattern_str, original_message, re.IGNORECASE):
-                    return True
+                if regex_lib is not None:
+                    if isinstance(pattern, str):
+                        matched = regex_lib.search(
+                            pattern,
+                            original_message,
+                            flags=regex_lib.IGNORECASE,
+                            timeout=0.05,
+                        )
+                    else:
+                        matched = pattern.search(original_message, timeout=0.05)
+                    if matched:
+                        return True
+                else:
+                    if isinstance(pattern, str):
+                        if re.search(pattern, original_message, re.IGNORECASE):
+                            return True
+                    elif pattern.search(original_message):
+                        return True
+            except TimeoutError:
+                logger.warning("Regex evaluation timed out in rule %s", rule.id)
             except re.error as exc:
                 logger.warning("Invalid regex in rule %s: %s", rule.id, exc)
         return False

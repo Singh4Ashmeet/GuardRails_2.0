@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv*/
+
+# Environment & local databases
+.env
+.env.*
+*.sqlite3
+*.db
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+
+# Local OpenBao dev harness (certs, keys, data, env, init artifacts)
+infra/openbao/tls/
+infra/openbao/data/
+infra/openbao/.env
+infra/openbao/*.json
+!infra/openbao/.env.example

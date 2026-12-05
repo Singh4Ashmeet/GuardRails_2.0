@@ -11,6 +11,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from backend.db.database import get_db
 from backend.middleware.rbac import build_role_context
 from backend.routers import conversation as conversation_router
+from backend.security.passwords import hash_password
+from backend.services.redis_manager import redis_manager
 
 
 class FakeResult:
@@ -77,8 +79,27 @@ def test_api_namespace_health_and_metrics_dashboard(monkeypatch, client):
     assert metrics.json()["time_range"] == "24h"
 
 
-def test_admin_roles_and_config_contract(client):
-    headers = {"x-api-key": "test-api-key"}
+def test_admin_roles_and_config_contract(monkeypatch, client):
+    async def fake_validate_session(token):
+        return {"analyst_id": "admin_1", "tenant_id": "org_1", "email": "admin@demo.com", "principal_type": "human"}
+
+    async def fake_load_role_context_from_db(db, *, analyst_id=None, tenant_id=None, email=None, session_created_at=None):
+        return build_role_context(
+            analyst_id="admin_1",
+            email="admin@demo.com",
+            roles=["ADMIN"],
+            auth_type="session",
+            tenant_id=tenant_id or "org_1",
+        )
+
+    monkeypatch.setattr(redis_manager, "validate_session", fake_validate_session)
+    monkeypatch.setattr("backend.middleware.auth._load_role_context_from_db", fake_load_role_context_from_db)
+
+    # Machine API key must not access admin endpoints
+    machine_roles = client.get("/api/admin/roles", headers={"x-api-key": "test-api-key"})
+    assert machine_roles.status_code == 403
+
+    headers = {"x-session-token": "admin-session-token"}
     roles = client.get("/api/admin/roles", headers=headers)
     config = client.get("/api/admin/config", headers=headers)
 
@@ -89,31 +110,42 @@ def test_admin_roles_and_config_contract(client):
 
 
 def test_api_login_alias_and_bearer_session_contract(monkeypatch, client):
+    fake_org = type("Org", (), {"id": "org_1", "slug": "demo-org", "status": "active"})()
     fake_analyst = type(
         "Analyst",
         (),
-        {"id": "analyst_demo", "email": "analyst@demo.com", "display_name": "Demo Analyst"},
+        {
+            "id": "analyst_demo",
+            "email": "analyst@demo.com",
+            "display_name": "Demo Analyst",
+            "password_hash": hash_password("DemoPass123!"),
+            "is_active": True,
+            "status": "active",
+            "last_login_at": None,
+        },
     )()
-    session = FakeSession(execute_results=[["ANALYST"]])
+    fake_membership = type("Mem", (), {"id": "mem_demo", "tenant_id": "org_1", "analyst_id": "analyst_demo", "is_active": True, "status": "active"})()
+    session = FakeSession(execute_results=[fake_org, fake_analyst, fake_membership, ["ANALYST"]])
     client.app.dependency_overrides[get_db] = override_db(session)
 
-    async def fake_ensure_operator(db, *, email, display_name, requested_role):
-        return fake_analyst
-
-    async def fake_load_role_context_from_db(db, *, analyst_id=None, email=None):
+    async def fake_load_role_context_from_db(db, *, analyst_id=None, tenant_id=None, email=None, session_created_at=None):
         return build_role_context(
             analyst_id=analyst_id or fake_analyst.id,
             email=email or fake_analyst.email,
             roles=["ANALYST"],
             auth_type="session",
+            tenant_id=tenant_id or "org_1",
         )
 
-    monkeypatch.setattr("backend.routers.auth._ensure_operator", fake_ensure_operator)
     monkeypatch.setattr("backend.middleware.auth._load_role_context_from_db", fake_load_role_context_from_db)
     login_response = client.post(
         "/api/login",
-        headers={"x-api-key": "test-api-key"},
-        json={"email": "analyst@demo.com", "password": "demo123", "display_name": "Demo Analyst"},
+        json={
+            "organization_slug": "demo-org",
+            "email": "analyst@demo.com",
+            "password": "DemoPass123!",
+            "display_name": "Demo Analyst",
+        },
     )
 
     assert login_response.status_code == 200
@@ -123,13 +155,11 @@ def test_api_login_alias_and_bearer_session_contract(monkeypatch, client):
 
     me_response = client.get(
         "/api/me",
-        headers={
-            "x-api-key": "test-api-key",
-            "Authorization": f"Bearer {body['session_token']}",
-        },
+        headers={"Authorization": f"Bearer {body['session_token']}"},
     )
     assert me_response.status_code == 200
     assert me_response.json()["email"] == "analyst@demo.com"
+    assert me_response.json()["principal_type"] == "human"
 
 
 def test_conversation_fetch_contract(monkeypatch, client):
@@ -175,7 +205,22 @@ def test_conversation_fetch_contract(monkeypatch, client):
     monkeypatch.setattr(conversation_router, "fetch_conversation_history", fake_history)
     monkeypatch.setattr(conversation_router, "get_audit_trail", fake_trail)
 
-    response = client.get("/api/conversation/conv_contract", headers={"x-api-key": "test-api-key"})
+    async def fake_validate_session(token):
+        return {"analyst_id": "analyst_1", "tenant_id": "org_1", "email": "analyst1@demo.com", "principal_type": "human"}
+
+    async def fake_load_role_context_from_db(db, *, analyst_id=None, tenant_id=None, email=None, session_created_at=None):
+        return build_role_context(
+            analyst_id="analyst_1",
+            email="analyst1@demo.com",
+            roles=["ANALYST"],
+            auth_type="session",
+            tenant_id=tenant_id or "org_1",
+        )
+
+    monkeypatch.setattr(redis_manager, "validate_session", fake_validate_session)
+    monkeypatch.setattr("backend.middleware.auth._load_role_context_from_db", fake_load_role_context_from_db)
+
+    response = client.get("/api/conversation/conv_contract", headers={"x-session-token": "analyst-sess"})
     body = response.json()
 
     assert response.status_code == 200

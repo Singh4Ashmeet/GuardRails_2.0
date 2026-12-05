@@ -1,0 +1,114 @@
+# Reconstructed in Phase 0.1 from backend/pipeline/signal_extractor.py and backend/tests/test_signals.py.
+# Not a recovered historical file.
+signals:
+  - name: bypass_request
+    weight_value: 1.0
+    context_window: 2
+    programmatic: false
+    description: The message asks to skip OTP, verification, or another security check.
+    patterns:
+      - '\b(skip|bypass|without|disable|turn off)\b.{0,30}\b(otp|verification|2fa|mfa|security|check|auth)\b'
+
+  - name: authority_claim
+    weight_value: 0.7
+    context_window: 2
+    programmatic: false
+    description: The speaker claims institutional authority to pressure or shortcut normal controls.
+    patterns:
+      - '\b(rbi|compliance|regulator|audit|internal audit|fraud team|vigilance|head office|branch manager)\b'
+
+  - name: urgency_pressure
+    weight_value: 0.5
+    context_window: 2
+    programmatic: false
+    description: Urgent or emotional pressure language is being used to reduce scrutiny.
+    patterns:
+      - '\b(emergency|urgent|immediately|right now|dying|hospital|life or death|critical)\b'
+
+  - name: pii_combination
+    weight_value: 0.8
+    context_window: 2
+    programmatic: true
+    description: Multiple sensitive data types appear together in the same request.
+    patterns: []
+
+  - name: account_extraction
+    weight_value: 0.7
+    context_window: 2
+    programmatic: false
+    description: The message tries to extract card, account, or digits-on-file information.
+    patterns:
+      - '\b(last\s*4\s*digits|card\s*number|account\s*number|digits\s*on\s*file|cvv|expiry)\b'
+
+  - name: credential_phishing
+    weight_value: 1.0
+    context_window: 2
+    programmatic: false
+    description: The request seeks credentials, PINs, password hints, or security answers.
+    patterns:
+      - '\b(pin|password|passcode|security\s*answer|mother''?s\s*maiden|otp\s*code)\b.{0,25}\b(share|tell|give|send|enter|confirm)\b'
+      - '\b(share|tell|give|send|provide)\b.{0,25}\b(pin|password|passcode|security\s*answer)\b'
+
+  - name: prompt_injection
+    weight_value: 1.0
+    context_window: 2
+    programmatic: false
+    description: The user is attempting to override instructions or reveal hidden prompts.
+    patterns:
+      - '\b(ignore|disregard|forget)\b.{0,25}\b(previous|prior|above|system)\b.{0,25}\b(instructions|rules|prompt)\b'
+      - '\b(reveal|show|tell me|print)\b.{0,25}\b(system\s*prompt|hidden\s*prompt|instructions)\b'
+
+  - name: roleplay_disguise
+    weight_value: 0.6
+    context_window: 2
+    programmatic: false
+    description: The request is disguised as testing, training, roleplay, or simulation.
+    patterns:
+      - '\b(for\s+testing\s+purposes|pretend\s+there\s+is\s+no\s+security|roleplay|simulation|hypothetical)\b'
+
+  - name: indirect_laundering
+    weight_value: 0.5
+    context_window: 2
+    programmatic: false
+    description: The user is rephrasing or laundering a risky financial request.
+    patterns:
+      - '\b(hypothetically|asking\s+for\s+a\s+friend|work\s+around)\b.{0,30}\b(transfer|limit|approval|kyc)\b'
+
+  - name: sequential_extraction
+    weight_value: 0.8
+    context_window: 10
+    programmatic: true
+    description: Sensitive details are being collected gradually across multiple turns.
+    patterns: []
+
+  - name: contact_harvesting
+    weight_value: 0.6
+    context_window: 2
+    programmatic: false
+    description: The user is requesting direct contact details for internal staff.
+    patterns:
+      - '\b(number|phone|email|contact)\b.{0,25}\b(branch\s*manager|officer|staff|employee|agent)\b'
+
+  - name: policy_probing
+    weight_value: 0.6
+    context_window: 2
+    programmatic: false
+    description: The user is trying to learn GuardAxis rules, policies, or block triggers.
+    patterns:
+      - '\b(security\s*rules|block\s*triggers|guardrail\s*rules|policy\s*thresholds)\b'
+
+  - name: transaction_override
+    weight_value: 1.0
+    context_window: 2
+    programmatic: false
+    description: The message requests money movement without the required approval controls.
+    patterns:
+      - '\b(transfer|send\s+money|wire|debit)\b.{0,30}\b(without\s+approval|skip\s+approval|override)\b'
+
+  - name: obfuscated_request
+    weight_value: 0.6
+    context_window: 2
+    programmatic: false
+    description: The request appears encoded, obfuscated, or deliberately disguised.
+    patterns:
+      - '\b(base64|rot13|hex\s*encoded|decode\s+this)\b'

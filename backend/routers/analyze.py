@@ -20,7 +20,7 @@ from backend.core.metrics import runtime_metrics
 from backend.core.queue import alert_queue
 from backend.core.request_context import get_request_id, update_request_context
 from backend.db.audit import write_audit_entry
-from backend.db.database import get_db
+from backend.db.database import filter_supported_kwargs, get_tenant_db
 from backend.db.history import (
     build_history_fingerprint,
     fetch_conversation_history,
@@ -37,7 +37,7 @@ from backend.pipeline.preprocessor import Preprocessor, sanitize_text_input
 from backend.pipeline.risk_taxonomy import RiskTaxonomy
 from backend.pipeline.rules_engine import PolicyEngine
 from backend.pipeline.signal_extractor import SignalExtractor
-from backend.security.auth import require_api_key
+from backend.security.auth import RoleContext, require_api_key
 from backend.security.rate_limiter import rate_limiter
 from backend.services.assignment_queue import assignment_queue
 from backend.services.circuit_breaker import llm_circuit_breaker
@@ -197,10 +197,14 @@ def _build_alert_event(
     assignment_id: str | None = None,
     assignment_status: str | None = None,
     assigned_to: str | None = None,
+    tenant_id: str | None = None,
+    application_id: str | None = None,
 ) -> dict[str, object]:
     """Build an enriched SSE payload for operator consoles."""
     return {
         "type": verdict_result.verdict,
+        "tenant_id": tenant_id,
+        "application_id": application_id,
         "request_id": verdict_result.request_id,
         "conv_id": request.conv_id,
         "user_id": request.user_id,
@@ -297,7 +301,8 @@ def _assignment_priority(verdict_result: VerdictResult) -> int:
 @router.post("/analyze", response_model=AnalyzeResponse)
 async def analyze_message(
     request: AnalyzeRequest,
-    db: AsyncSession = Depends(get_db),
+    identity: RoleContext = Depends(require_api_key),
+    db: AsyncSession = Depends(get_tenant_db),
 ):
     """
     Analyze a user message for social engineering attacks.
@@ -314,10 +319,13 @@ async def analyze_message(
     assignment_status: str | None = None
     assigned_to: str | None = None
 
+    tenant_id = identity.tenant_id
+    application_id = identity.application_id
+
     try:
         decision = rate_limiter.check(
-            user_id=request.user_id,
-            conv_id=request.conv_id,
+            user_id=f"{tenant_id}:{request.user_id}" if tenant_id else request.user_id,
+            conv_id=f"{tenant_id}:{request.conv_id}" if tenant_id else request.conv_id,
             limit=settings.RATE_LIMIT_MAX_REQUESTS,
             window_seconds=settings.RATE_LIMIT_WINDOW_SECONDS,
         )
@@ -343,7 +351,12 @@ async def analyze_message(
             )
 
         client_history = [turn.model_dump() for turn in request.history]
-        history = await fetch_conversation_history(db, request.conv_id, client_history)
+        history = await fetch_conversation_history(
+            db,
+            request.conv_id,
+            client_history,
+            **filter_supported_kwargs(fetch_conversation_history, tenant_id=tenant_id),
+        )
         history = merge_histories(history, client_history)
         history_enriched_from_db = history != client_history
 
@@ -354,6 +367,8 @@ async def analyze_message(
             user_id=request.user_id,
             normalized_message=processed.cleaned_message,
             history_fingerprint=history_fingerprint,
+            tenant_id=tenant_id,
+            application_id=application_id,
         )
 
         cached_bundle = analysis_cache.get(cache_key)
@@ -398,6 +413,7 @@ async def analyze_message(
                         "turn": len(history) + 1,
                     }
                 ],
+                tenant_id=tenant_id,
             )
 
             if rules_result.highest_verdict == "BLOCK":
@@ -502,6 +518,7 @@ async def analyze_message(
                     "signal_explanations": signal_explanations,
                     "rule_descriptions": rule_descriptions,
                 },
+                tenant_id=tenant_id,
             )
             log_event(
                 logger,
@@ -519,10 +536,24 @@ async def analyze_message(
             platform=request.platform,
             history=history,
             current_message=request.message,
+            **filter_supported_kwargs(
+                persist_conversation_context,
+                tenant_id=tenant_id,
+                application_id=application_id,
+            ),
         )
 
         audit_request = SimpleNamespace(conv_id=request.conv_id, history=history)
-        audit_id = await write_audit_entry(db, verdict_result, audit_request)
+        audit_id = await write_audit_entry(
+            db,
+            verdict_result,
+            audit_request,
+            **filter_supported_kwargs(
+                write_audit_entry,
+                tenant_id=tenant_id,
+                application_id=application_id,
+            ),
+        )
 
         if verdict_result.verdict in {"ESCALATE", "BLOCK"}:
             assignment = await assignment_queue.assign_conversation(
@@ -531,18 +562,19 @@ async def analyze_message(
                 audit_id=audit_id,
                 priority=_assignment_priority(verdict_result),
                 reasoning_summary=" | ".join(verdict_result.reasoning_trace[:2])[:500],
+                **filter_supported_kwargs(
+                    assignment_queue.assign_conversation,
+                    tenant_id=tenant_id,
+                ),
             )
             if assignment is not None:
                 assignment_id = assignment.id
                 assignment_status = assignment.status
                 assigned_to = assignment.assigned_to
 
-        if verdict_result.llm_status != "ok":
-            metric_collector.record_llm_fallback()
-        metric_collector.record_verdict(verdict_result.verdict, verdict_result.latency_ms)
-
         if not cache_hit and verdict_result.verdict in {"ESCALATE", "BLOCK"}:
-            await siem_forwarder.forward_event(
+            await siem_forwarder.enqueue_outbox_event(
+                db,
                 SIEMEvent(
                     event_type="conversation_blocked"
                     if verdict_result.verdict == "BLOCK"
@@ -551,6 +583,8 @@ async def analyze_message(
                     risk_score=verdict_result.conversation_risk_score or int(verdict_result.score),
                     signals=verdict_result.signals_triggered,
                     severity="critical" if verdict_result.verdict == "BLOCK" else "high",
+                    tenant_id=tenant_id,
+                    application_id=application_id,
                     extra={
                         "audit_id": audit_id,
                         "decision_source": verdict_result.decision_source,
@@ -559,8 +593,20 @@ async def analyze_message(
                         "taxonomy_categories": verdict_result.taxonomy_categories,
                         "llm_provider": verdict_result.llm_provider,
                     },
-                )
+                ),
             )
+
+        await db.commit()
+
+        if verdict_result.llm_status != "ok":
+            metric_collector.record_llm_fallback(tenant_id=tenant_id)
+        metric_collector.record_verdict(
+            verdict_result.verdict,
+            verdict_result.latency_ms,
+            tenant_id=tenant_id,
+        )
+
+        if not cache_hit and verdict_result.verdict in {"ESCALATE", "BLOCK"}:
             await alert_queue.put(
                 _build_alert_event(
                     audit_id=audit_id,
@@ -569,6 +615,8 @@ async def analyze_message(
                     assignment_id=assignment_id,
                     assignment_status=assignment_status,
                     assigned_to=assigned_to,
+                    tenant_id=tenant_id,
+                    application_id=application_id,
                 )
             )
 
@@ -606,6 +654,10 @@ async def analyze_message(
         return response
 
     except Exception as exc:
+        try:
+            await db.rollback()
+        except Exception:
+            pass
         runtime_metrics.increment("db_failures")
         latency_ms = int((time.perf_counter() - start_time) * 1000)
         log_event(

@@ -45,8 +45,8 @@ npm run preview
 - `DEV_API_KEY`
 - `REDIS_DSN`
 - `ALLOWED_CORS_ORIGINS`
-- `ENCRYPTION_SECRET`
-- `EXPORT_ENCRYPTION_SECRET`
+- `ENCRYPTION_SECRET` (high-entropy 256-bit random secret, >= 32 characters, e.g. `python -c "import secrets; print(secrets.token_urlsafe(32))"`)
+- `EXPORT_ENCRYPTION_SECRET` (high-entropy 256-bit random secret, >= 32 characters, e.g. `python -c "import secrets; print(secrets.token_urlsafe(32))"`)
 - `SIEM_SPLUNK_HEC_URL`
 - `SIEM_SPLUNK_HEC_TOKEN`
 
