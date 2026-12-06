@@ -635,16 +635,17 @@ def test_pg16_retention_migration_rls_immutability_and_legacy_hold(
             # Multi-version references on a legacy-held binding cannot become eligible_for_cleanup
             for ver in (1, 2):
                 with pytest.raises(Exception, match="legacy_untracked_hold"):
-                    conn.execute(
-                        text(
-                            "INSERT INTO public.historical_key_references "
-                            "(id, tenant_id, binding_id, cluster_id, transit_key_name, transit_key_version, "
-                            "active_export_count, custody_state, legacy_untracked_hold, created_at, updated_at) "
-                            "VALUES (:id, 'org_a', 'bind_a1', 'cl_a', 'local-dev--org_a--kek', :ver, "
-                            "0, 'eligible_for_cleanup', false, :now, :now)"
-                        ),
-                        {"id": f"hkr_blocked_v{ver}", "ver": ver, "now": now},
-                    )
+                    with conn.begin_nested():
+                        conn.execute(
+                            text(
+                                "INSERT INTO public.historical_key_references "
+                                "(id, tenant_id, binding_id, cluster_id, transit_key_name, transit_key_version, "
+                                "active_export_count, custody_state, legacy_untracked_hold, created_at, updated_at) "
+                                "VALUES (:id, 'org_a', 'bind_a1', 'cl_a', 'local-dev--org_a--kek', :ver, "
+                                "0, 'eligible_for_cleanup', false, :now, :now)"
+                            ),
+                            {"id": f"hkr_blocked_v{ver}", "ver": ver, "now": now},
+                        )
 
             # Upserts cannot clear an existing legacy_untracked_hold=true on historical_key_references
             conn.execute(
@@ -658,18 +659,19 @@ def test_pg16_retention_migration_rls_immutability_and_legacy_hold(
                 {"now": now},
             )
             with pytest.raises(Exception, match="cannot be cleared"):
-                conn.execute(
-                    text(
-                        "INSERT INTO public.historical_key_references "
-                        "(id, tenant_id, binding_id, cluster_id, transit_key_name, transit_key_version, "
-                        "active_export_count, custody_state, legacy_untracked_hold, created_at, updated_at) "
-                        "VALUES ('hkr_hold_v1_upd', 'org_a', 'bind_a1', 'cl_a', 'local-dev--org_a--kek', 1, "
-                        "0, 'active_custody', false, :now, :now) "
-                        "ON CONFLICT (tenant_id, binding_id, transit_key_version) "
-                        "DO UPDATE SET legacy_untracked_hold = EXCLUDED.legacy_untracked_hold"
-                    ),
-                    {"now": now},
-                )
+                with conn.begin_nested():
+                    conn.execute(
+                        text(
+                            "INSERT INTO public.historical_key_references "
+                            "(id, tenant_id, binding_id, cluster_id, transit_key_name, transit_key_version, "
+                            "active_export_count, custody_state, legacy_untracked_hold, created_at, updated_at) "
+                            "VALUES ('hkr_hold_v1_upd', 'org_a', 'bind_a1', 'cl_a', 'local-dev--org_a--kek', 1, "
+                            "0, 'active_custody', false, :now, :now) "
+                            "ON CONFLICT (tenant_id, binding_id, transit_key_version) "
+                            "DO UPDATE SET legacy_untracked_hold = EXCLUDED.legacy_untracked_hold"
+                        ),
+                        {"now": now},
+                    )
 
         # 3, 4, 5. RLS isolation and guardaxis_app cannot clear binding-level legacy_untracked_hold
         digest = _sha256_hex()
@@ -754,14 +756,15 @@ def test_pg16_retention_migration_rls_immutability_and_legacy_hold(
                 {"now": now},
             )
             with pytest.raises(Exception):
-                conn.execute(
-                    text(
-                        "INSERT INTO public.rewrap_operations "
-                        "(id, tenant_id, export_id, source_binding_id, target_binding_id, status, attempt_count, created_at, updated_at) "
-                        "VALUES ('rw_pg_2', 'org_a', 'exp_pg_a', 'bind_a1', 'bind_a2', 'in_progress', 0, :now, :now)"
-                    ),
-                    {"now": now},
-                )
+                with conn.begin_nested():
+                    conn.execute(
+                        text(
+                            "INSERT INTO public.rewrap_operations "
+                            "(id, tenant_id, export_id, source_binding_id, target_binding_id, status, attempt_count, created_at, updated_at) "
+                            "VALUES ('rw_pg_2', 'org_a', 'exp_pg_a', 'bind_a1', 'bind_a2', 'in_progress', 0, :now, :now)"
+                        ),
+                        {"now": now},
+                    )
 
         # 2. Downgrade safety refuses when populated
         with pytest.raises(RuntimeError, match="Refusing destructive downgrade"):
