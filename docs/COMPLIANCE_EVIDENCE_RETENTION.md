@@ -4,7 +4,7 @@
 
 ## 1. Schema and Relationships
 
-Migration `0014_phase_q2_compliance_retention` (revising `0013_phase_q2_reconcile`) introduces three tenant-scoped tables and two composite uniqueness constraints on `tenant_openbao_bindings`:
+Migration `0014_q2_retention` (revising `0013_phase_q2_reconcile`) introduces three tenant-scoped tables and two composite uniqueness constraints on `tenant_openbao_bindings`:
 
 1. **`compliance_exports`** (Authoritative Export Manifest)
    - Records every v3 compliance export's cryptographic provenance (`tenant_id`, `conversation_id`, `envelope_version = 3`, `binding_id`, `cluster_id`, `transit_key_name`, `transit_key_version`, `purpose`, `content_digest`, `delivery_mode`, `artifact_storage_reference`, `created_by_analyst_id`, `created_at`, `supersedes_export_id`) and lifecycle state (`retention_state`, `retention_until`, `rewrap_state`, `rewrapped_at`).
@@ -58,7 +58,7 @@ All three tables have `ENABLE + FORCE ROW LEVEL SECURITY`, are owned by `guardax
 
 ## 7. Migration & Rollback Safety
 
-- `0014_phase_q2_compliance_retention` is strictly additive and does not modify historical migrations.
+- `0014_q2_retention` is strictly additive and does not modify historical migrations.
 - `downgrade()` checks `COUNT(*)` on `compliance_exports`, `historical_key_references`, and `rewrap_operations` and **refuses destructive downgrade** (`RuntimeError`) if any rows exist. Operators must explicitly archive and clear retention records before downgrading.
 
 ## 8. Deferred Work (Loops 2.8–2.12)

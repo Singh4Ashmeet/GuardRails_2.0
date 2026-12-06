@@ -1,6 +1,6 @@
 """Phase Q2.1.3.5 Loop 2.7: Compliance evidence retention data model, RLS, and immutability.
 
-Revision ID: 0014_phase_q2_compliance_retention
+Revision ID: 0014_q2_retention
 Revises: 0013_phase_q2_reconcile
 Create Date: 2026-12-06
 
@@ -16,7 +16,7 @@ import sqlalchemy as sa
 from sqlalchemy import text
 
 
-revision = "0014_phase_q2_compliance_retention"
+revision = "0014_q2_retention"
 down_revision = "0013_phase_q2_reconcile"
 branch_labels = None
 depends_on = None
