@@ -99,16 +99,30 @@ def test_alembic_upgrade_preserves_legacy_records_and_downgrade(tmp_path, monkey
             "organization_memberships",
         }.issubset(tables)
 
-        # Verify ORM metadata table/column parity with migrated schema at 0003
-        for table_name, table_obj in Base.metadata.tables.items():
-            if table_name in {"siem_outbox", "openbao_clusters", "tenant_openbao_bindings"}:
-                continue
-            assert table_name in tables
-            migrated_cols = {col["name"] for col in inspector.get_columns(table_name)}
-            model_cols = {col.name for col in table_obj.columns}
-            if table_name == "audit_events":
-                model_cols -= {"audit_scope", "chain_version", "chain_seq"}
-            assert model_cols == migrated_cols, f"Column mismatch on {table_name}"
+        # Verify explicit historical schema contract at revision 0003
+        expected_0003_tables = {
+            "alembic_version",
+            "analysts",
+            "user_roles",
+            "conversations",
+            "messages",
+            "audit_log",
+            "analyst_actions",
+            "conversation_assignments",
+            "analyst_sessions",
+            "audit_events",
+            "organizations",
+            "applications",
+            "application_api_keys",
+            "organization_memberships",
+        }
+        assert expected_0003_tables.issubset(tables)
+        assert {"tenant_id", "application_id"}.issubset(
+            {c["name"] for c in inspector.get_columns("conversations")}
+        )
+        assert "is_platform_admin" in {
+            c["name"] for c in inspector.get_columns("analysts")
+        }
 
         # Verify legacy records survived unchanged with NULL tenant_id (no arbitrary default tenant)
         with engine.connect() as conn:
@@ -142,6 +156,29 @@ def test_alembic_upgrade_preserves_legacy_records_and_downgrade(tmp_path, monkey
         ):
             assert removed not in tables_after
         assert "tenant_id" not in {c["name"] for c in inspector_after.get_columns("conversations")}
+    finally:
+        engine.dispose()
+
+
+def test_current_head_orm_schema_parity(tmp_path, monkeypatch):
+    """Verify ORM Base.metadata matches the current Alembic head schema."""
+    db_path = tmp_path / "current_head_parity.sqlite3"
+    async_url = f"sqlite+aiosqlite:///{db_path.as_posix()}"
+    sync_url = f"sqlite:///{db_path.as_posix()}"
+    monkeypatch.setattr(settings, "DATABASE_URL", async_url)
+
+    cfg = _alembic_config(sync_url)
+    command.upgrade(cfg, "head")
+
+    engine = _sqlite_fk_engine(db_path)
+    try:
+        inspector = inspect(engine)
+        tables = set(inspector.get_table_names())
+        for table_name, table_obj in Base.metadata.tables.items():
+            assert table_name in tables, f"Missing table at head: {table_name}"
+            migrated_cols = {col["name"] for col in inspector.get_columns(table_name)}
+            model_cols = {col.name for col in table_obj.columns}
+            assert model_cols == migrated_cols, f"Column mismatch at head on {table_name}"
     finally:
         engine.dispose()
 

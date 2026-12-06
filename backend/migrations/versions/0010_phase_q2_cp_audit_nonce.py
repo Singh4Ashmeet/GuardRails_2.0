@@ -27,6 +27,12 @@ def upgrade() -> None:
 
     conn.execute(
         text(
+            "DROP FUNCTION IF EXISTS public.fn_append_control_plane_audit_event("
+            "varchar, varchar, varchar, varchar, varchar, varchar, jsonb)"
+        )
+    )
+    conn.execute(
+        text(
             """
             CREATE OR REPLACE FUNCTION public.fn_append_control_plane_audit_event(
                 p_audit_scope varchar(16),
@@ -159,7 +165,7 @@ def upgrade() -> None:
                     'openbao_lifecycle_transition_rejected'
                 ) THEN
                     RAISE EXCEPTION 'Unsupported control-plane audit event_type: %', p_event_type;
-                END IF.
+                END IF;
 
                 -- Validate cluster_id if provided
                 IF p_cluster_id IS NOT NULL THEN
@@ -169,7 +175,7 @@ def upgrade() -> None:
                     IF NOT v_cluster_exists THEN
                         RAISE EXCEPTION 'Referenced openbao_cluster does not exist.';
                     END IF;
-                END IF.
+                END IF;
 
                 -- Validate binding_id if provided
                 IF p_binding_id IS NOT NULL THEN
@@ -180,29 +186,29 @@ def upgrade() -> None:
 
                     IF v_binding_tenant IS NULL THEN
                         RAISE EXCEPTION 'Referenced tenant_openbao_binding does not exist.';
-                    END IF.
+                    END IF;
                     IF p_audit_scope = 'tenant' AND v_binding_tenant <> p_tenant_id THEN
                         RAISE EXCEPTION 'Binding tenant_id mismatch.';
-                    END IF.
+                    END IF;
                     IF p_cluster_id IS NOT NULL AND v_binding_cluster <> p_cluster_id THEN
                         RAISE EXCEPTION 'Binding cluster_id mismatch.';
-                    END IF.
-                END IF.
+                    END IF;
+                END IF;
 
                 -- Validate details
                 v_details := COALESCE(p_details, '{}'::jsonb);
                 IF pg_catalog.jsonb_typeof(v_details) <> 'object' THEN
                     RAISE EXCEPTION 'Audit details must be a JSON object.';
-                END IF.
+                END IF;
                 IF pg_catalog.octet_length(v_details::text) > 16384 THEN
                     RAISE EXCEPTION 'Audit details payload exceeds maximum size.';
-                END IF.
+                END IF;
                 IF v_details ?| ARRAY[
                     'prev_hash', 'content_hash', 'secret_id', 'client_token',
                     'root_token', 'private_key', 'dek', 'wrapped_dek', 'authorization'
                 ] THEN
                     RAISE EXCEPTION 'Forbidden hash or secret field in audit details.';
-                END IF.
+                END IF;
 
                 -- Acquire per-chain advisory lock
                 v_lock_key := pg_catalog.hashtextextended(
@@ -228,7 +234,7 @@ def upgrade() -> None:
                       AND ae.tenant_id IS NULL
                     ORDER BY ae.chain_seq DESC NULLS LAST, ae.created_at DESC, ae.id DESC
                     LIMIT 1;
-                END IF.
+                END IF;
 
                 v_prev_hash := COALESCE(v_prev_hash, pg_catalog.repeat('0', 64));
                 v_next_seq := COALESCE(v_prev_seq, 0) + 1;
@@ -306,6 +312,12 @@ def upgrade() -> None:
 def downgrade() -> None:
     conn = op.get_bind()
     if conn.dialect.name == "postgresql":
+        conn.execute(
+            text(
+                "DROP FUNCTION IF EXISTS public.fn_append_control_plane_audit_event("
+                "varchar, varchar, varchar, varchar, varchar, varchar, jsonb)"
+            )
+        )
         # Restore the previous function signature (with p_actor_analyst_id)
         conn.execute(
             text(
@@ -351,22 +363,22 @@ def downgrade() -> None:
                     IF p_audit_scope = 'tenant' THEN
                         IF p_tenant_id IS NULL OR p_tenant_id !~ '^[A-Za-z0-9_-]{1,64}$' THEN
                             RAISE EXCEPTION 'Valid tenant_id is required for tenant audit_scope.';
-                        END IF.
+                        END IF;
                         SELECT EXISTS(
                             SELECT 1 FROM public.organizations o WHERE o.id = p_tenant_id
                         ) INTO v_org_exists;
                         IF NOT v_org_exists THEN
                             RAISE EXCEPTION 'Referenced organization does not exist.';
-                        END IF.
+                        END IF;
                     ELSE
                         IF p_tenant_id IS NOT NULL THEN
                             RAISE EXCEPTION 'tenant_id must be NULL for platform audit_scope.';
-                        END IF.
-                    END IF.
+                        END IF;
+                    END IF;
 
                     IF p_actor_analyst_id IS NULL OR trim(p_actor_analyst_id) = '' THEN
                         RAISE EXCEPTION 'Initiating actor analyst_id is required.';
-                    END IF.
+                    END IF;
 
                     SELECT (a.is_active AND a.status = 'active' AND a.is_platform_admin)
                     INTO v_actor_ok
@@ -375,7 +387,7 @@ def downgrade() -> None:
 
                     IF NOT COALESCE(v_actor_ok, false) THEN
                         RAISE EXCEPTION 'Actor is invalid, inactive, or lacks platform administrator authority.';
-                    END IF.
+                    END IF;
 
                     IF p_event_type IS NULL OR p_event_type NOT IN (
                         'openbao_cluster_registered',
@@ -393,7 +405,7 @@ def downgrade() -> None:
                         'openbao_lifecycle_transition_rejected'
                     ) THEN
                         RAISE EXCEPTION 'Unsupported control-plane audit event_type: %', p_event_type;
-                    END IF.
+                    END IF;
 
                     IF p_cluster_id IS NOT NULL THEN
                         SELECT EXISTS(
@@ -401,8 +413,8 @@ def downgrade() -> None:
                         ) INTO v_cluster_exists;
                         IF NOT v_cluster_exists THEN
                             RAISE EXCEPTION 'Referenced openbao_cluster does not exist.';
-                        END IF.
-                    END IF.
+                        END IF;
+                    END IF;
 
                     IF p_binding_id IS NOT NULL THEN
                         SELECT b.tenant_id, b.cluster_id
@@ -412,28 +424,28 @@ def downgrade() -> None:
 
                         IF v_binding_tenant IS NULL THEN
                             RAISE EXCEPTION 'Referenced tenant_openbao_binding does not exist.';
-                        END IF.
+                        END IF;
                         IF p_audit_scope = 'tenant' AND v_binding_tenant <> p_tenant_id THEN
                             RAISE EXCEPTION 'Binding tenant_id mismatch.';
-                        END IF.
+                        END IF;
                         IF p_cluster_id IS NOT NULL AND v_binding_cluster <> p_cluster_id THEN
                             RAISE EXCEPTION 'Binding cluster_id mismatch.';
-                        END IF.
-                    END IF.
+                        END IF;
+                    END IF;
 
                     v_details := COALESCE(p_details, '{}'::jsonb);
                     IF pg_catalog.jsonb_typeof(v_details) <> 'object' THEN
                         RAISE EXCEPTION 'Audit details must be a JSON object.';
-                    END IF.
+                    END IF;
                     IF pg_catalog.octet_length(v_details::text) > 16384 THEN
                         RAISE EXCEPTION 'Audit details payload exceeds maximum size.';
-                    END IF.
+                    END IF;
                     IF v_details ?| ARRAY[
                         'prev_hash', 'content_hash', 'secret_id', 'client_token',
                         'root_token', 'private_key', 'dek', 'wrapped_dek', 'authorization'
                     ] THEN
                         RAISE EXCEPTION 'Forbidden hash or secret field in audit details.';
-                    END IF.
+                    END IF;
 
                     v_lock_key := pg_catalog.hashtextextended(
                         'audit_chain:' || p_audit_scope || ':' || COALESCE(p_tenant_id, ''),
@@ -457,7 +469,7 @@ def downgrade() -> None:
                           AND ae.tenant_id IS NULL
                         ORDER BY ae.chain_seq DESC NULLS LAST, ae.created_at DESC, ae.id DESC
                         LIMIT 1;
-                    END IF.
+                    END IF;
 
                     v_prev_hash := COALESCE(v_prev_hash, pg_catalog.repeat('0', 64));
                     v_next_seq := COALESCE(v_prev_seq, 0) + 1;

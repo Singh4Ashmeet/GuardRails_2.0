@@ -87,6 +87,7 @@ class AuditAppendReceipt:
     prev_hash: str
     content_hash: str
     chain_seq: int
+    previous_status: str | None = None
 
 
 def _utcnow() -> datetime:
@@ -358,7 +359,13 @@ async def update_openbao_cluster_status(
             "correlation_id": correlation_id,
         },
     )
-    return cluster, receipt
+    return cluster, AuditAppendReceipt(
+        event_id=receipt.event_id,
+        prev_hash=receipt.prev_hash,
+        content_hash=receipt.content_hash,
+        chain_seq=receipt.chain_seq,
+        previous_status=prev_status,
+    )
 
 
 async def create_tenant_binding(

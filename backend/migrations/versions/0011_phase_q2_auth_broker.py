@@ -51,12 +51,12 @@ def upgrade() -> None:
                 IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'guardaxis_auth_broker') THEN
                     CREATE ROLE guardaxis_auth_broker WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
                 ELSE
-                    SELECT (rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolcanlogin)
+                    SELECT (NOT rolcanlogin OR rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolreplication)
                     INTO v_bad
                     FROM pg_roles
                     WHERE rolname = 'guardaxis_auth_broker';
-                    IF NOT v_bad THEN
-                        RAISE EXCEPTION 'guardaxis_auth_broker must have LOGIN but no elevated privileges';
+                    IF COALESCE(v_bad, true) THEN
+                        RAISE EXCEPTION 'guardaxis_auth_broker must have LOGIN and no elevated privileges';
                     END IF;
                 END IF;
             END
@@ -346,7 +346,7 @@ def upgrade() -> None:
                       AND ae.tenant_id IS NULL
                     ORDER BY ae.chain_seq DESC NULLS LAST, ae.created_at DESC, ae.id DESC
                     LIMIT 1;
-                END IF.
+                END IF;
 
                 v_prev_hash := COALESCE(v_prev_hash, pg_catalog.repeat('0', 64));
                 v_next_seq := COALESCE(v_prev_seq, 0) + 1;
@@ -420,7 +420,7 @@ def upgrade() -> None:
         )
     )
 
-    # 10. Add hash_api_key function if not exists (for nonce hashing in DB)
+    # 10. Add hash_api_key function using built-in pg_catalog.sha256 (no extension required)
     conn.execute(
         text(
             """
@@ -429,15 +429,21 @@ def upgrade() -> None:
             LANGUAGE sql
             IMMUTABLE
             STRICT
+            SECURITY DEFINER
             SET search_path = pg_catalog, public
             AS $$
-                SELECT encode(digest(p_key, 'sha256'), 'hex');
+                SELECT pg_catalog.encode(
+                    pg_catalog.sha256(pg_catalog.convert_to(p_key, 'UTF8')),
+                    'hex'
+                );
             $$;
             """
         )
     )
+    conn.execute(text("REVOKE ALL ON FUNCTION public.hash_api_key(text) FROM PUBLIC"))
     conn.execute(text("GRANT EXECUTE ON FUNCTION public.hash_api_key(text) TO guardaxis_audit_fn_owner"))
     conn.execute(text("GRANT EXECUTE ON FUNCTION public.hash_api_key(text) TO guardaxis_auth_broker"))
+    conn.execute(text("ALTER FUNCTION public.hash_api_key(text) OWNER TO guardaxis_audit_fn_owner"))
 
 
 def downgrade() -> None:
@@ -542,18 +548,18 @@ def downgrade() -> None:
                     IF p_audit_scope = 'tenant' THEN
                         IF p_tenant_id IS NULL OR p_tenant_id !~ '^[A-Za-z0-9_-]{1,64}$' THEN
                             RAISE EXCEPTION 'Valid tenant_id is required for tenant audit_scope.';
-                        END IF.
+                        END IF;
                         SELECT EXISTS(
                             SELECT 1 FROM public.organizations o WHERE o.id = p_tenant_id
                         ) INTO v_org_exists;
                         IF NOT v_org_exists THEN
                             RAISE EXCEPTION 'Referenced organization does not exist.';
-                        END IF.
+                        END IF;
                     ELSE
                         IF p_tenant_id IS NOT NULL THEN
                             RAISE EXCEPTION 'tenant_id must be NULL for platform audit_scope.';
-                        END IF.
-                    END IF.
+                        END IF;
+                    END IF;
 
                     IF p_event_type IS NULL OR p_event_type NOT IN (
                         'openbao_cluster_registered',
@@ -571,7 +577,7 @@ def downgrade() -> None:
                         'openbao_lifecycle_transition_rejected'
                     ) THEN
                         RAISE EXCEPTION 'Unsupported control-plane audit event_type: %', p_event_type;
-                    END IF.
+                    END IF;
 
                     IF p_cluster_id IS NOT NULL THEN
                         SELECT EXISTS(
@@ -579,8 +585,8 @@ def downgrade() -> None:
                         ) INTO v_cluster_exists;
                         IF NOT v_cluster_exists THEN
                             RAISE EXCEPTION 'Referenced openbao_cluster does not exist.';
-                        END IF.
-                    END IF.
+                        END IF;
+                    END IF;
 
                     IF p_binding_id IS NOT NULL THEN
                         SELECT b.tenant_id, b.cluster_id
@@ -590,28 +596,28 @@ def downgrade() -> None:
 
                         IF v_binding_tenant IS NULL THEN
                             RAISE EXCEPTION 'Referenced tenant_openbao_binding does not exist.';
-                        END IF.
+                        END IF;
                         IF p_audit_scope = 'tenant' AND v_binding_tenant <> p_tenant_id THEN
                             RAISE EXCEPTION 'Binding tenant_id mismatch.';
-                        END IF.
+                        END IF;
                         IF p_cluster_id IS NOT NULL AND v_binding_cluster <> p_cluster_id THEN
                             RAISE EXCEPTION 'Binding cluster_id mismatch.';
-                        END IF.
-                    END IF.
+                        END IF;
+                    END IF;
 
                     v_details := COALESCE(p_details, '{}'::jsonb);
                     IF pg_catalog.jsonb_typeof(v_details) <> 'object' THEN
                         RAISE EXCEPTION 'Audit details must be a JSON object.';
-                    END IF.
+                    END IF;
                     IF pg_catalog.octet_length(v_details::text) > 16384 THEN
                         RAISE EXCEPTION 'Audit details payload exceeds maximum size.';
-                    END IF.
+                    END IF;
                     IF v_details ?| ARRAY[
                         'prev_hash', 'content_hash', 'secret_id', 'client_token',
                         'root_token', 'private_key', 'dek', 'wrapped_dek', 'authorization'
                     ] THEN
                         RAISE EXCEPTION 'Forbidden hash or secret field in audit details.';
-                    END IF.
+                    END IF;
 
                     v_lock_key := pg_catalog.hashtextextended(
                         'audit_chain:' || p_audit_scope || ':' || COALESCE(p_tenant_id, ''),
@@ -635,7 +641,7 @@ def downgrade() -> None:
                           AND ae.tenant_id IS NULL
                         ORDER BY ae.chain_seq DESC NULLS LAST, ae.created_at DESC, ae.id DESC
                         LIMIT 1;
-                    END IF.
+                    END IF;
 
                     v_prev_hash := COALESCE(v_prev_hash, pg_catalog.repeat('0', 64));
                     v_next_seq := COALESCE(v_prev_seq, 0) + 1;
@@ -766,18 +772,30 @@ def downgrade() -> None:
     op.drop_constraint("uq_control_plane_authorizations_nonce_hash", "control_plane_authorizations", type_="unique")
     op.drop_column("control_plane_authorizations", "nonce_hash")
 
-    # Drop the broker role
-    conn.execute(
-        text(
-            """
-            DO $$
-            BEGIN
-                IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'guardaxis_auth_broker') THEN
-                    REVOKE ALL ON TABLE public.control_plane_authorizations FROM guardaxis_auth_broker;
-                    DROP ROLE guardaxis_auth_broker;
-                END IF;
-            END
-            $$;
-            """
+    # Drop the broker role only if no external/unrelated dependencies remain
+    if conn.dialect.name == "postgresql":
+        conn.execute(
+            text(
+                """
+                DO $$
+                DECLARE
+                    v_role_oid oid;
+                    v_dep_count integer;
+                BEGIN
+                    SELECT oid INTO v_role_oid FROM pg_catalog.pg_roles WHERE rolname = 'guardaxis_auth_broker';
+                    IF v_role_oid IS NOT NULL THEN
+                        REVOKE ALL ON TABLE public.control_plane_authorizations FROM guardaxis_auth_broker;
+                        REVOKE ALL ON SCHEMA public FROM guardaxis_auth_broker;
+                        SELECT COUNT(*) INTO v_dep_count
+                        FROM pg_catalog.pg_shdepend
+                        WHERE refobjid = v_role_oid;
+                        IF v_dep_count > 0 THEN
+                            RAISE EXCEPTION 'Cannot drop role guardaxis_auth_broker cleanly: % remaining object/privilege dependency(ies).', v_dep_count;
+                        END IF;
+                        DROP ROLE guardaxis_auth_broker;
+                    END IF;
+                END
+                $$;
+                """
+            )
         )
-    )

@@ -245,11 +245,18 @@ async def update_cluster_status(
     except ControlPlaneLifecycleError as e:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e))
 
+    if not receipt.previous_status:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Internal control-plane state error",
+        )
+
     await db.commit()
 
     return UpdateClusterStatusResponse(
         cluster_id=cluster.id,
-        previous_status=receipt.prev_hash,  # Note: we'd need to track this properly
+        previous_status=receipt.previous_status,
         new_status=cluster.status,
         audit_receipt={
             "event_id": receipt.event_id,

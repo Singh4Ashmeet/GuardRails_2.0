@@ -116,6 +116,13 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     conn = op.get_bind()
+    authz_count = int(
+        conn.execute(text("SELECT COUNT(*) FROM control_plane_authorizations")).scalar_one() or 0
+    )
+    if authz_count > 0:
+        raise RuntimeError(
+            f"Cannot downgrade 0009_phase_q2_cp_authz safely: {authz_count} authorization record(s) exist."
+        )
     if conn.dialect.name == "postgresql":
         conn.execute(text("DROP POLICY IF EXISTS control_plane_authz_fn_owner_update ON public.control_plane_authorizations"))
         conn.execute(text("DROP POLICY IF EXISTS control_plane_authz_fn_owner_select ON public.control_plane_authorizations"))
