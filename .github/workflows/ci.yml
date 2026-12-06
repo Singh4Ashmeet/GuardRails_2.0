@@ -105,6 +105,7 @@ jobs:
             backend/tests/test_phase_q2_role_validation_pg16.py \
             backend/tests/test_phase_q2_e2e_migration_pg16.py \
             backend/tests/test_phase_q2_control_plane_audit.py \
+            backend/tests/test_phase_q2_compliance_retention_schema.py \
             -v -rs --junitxml=pg16-junit.xml
 
       - name: Upload PG16 integration JUnit report
