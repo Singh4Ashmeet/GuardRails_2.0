@@ -122,7 +122,7 @@ def test_e2e_fresh_pg16_migration_and_security_regression(monkeypatch: pytest.Mo
         engine = create_engine(db_dsn)
         try:
             with engine.connect() as conn:
-                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0013_phase_q2_reconcile"
+                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0014_q2_retention"
 
                 # Verify function signature, owner, prosecdef, search_path
                 fn = conn.execute(
@@ -323,7 +323,7 @@ def test_e2e_historical_upgrade_and_empty_downgrade_roundtrip(
 
             command.upgrade(cfg, "head")
             with engine.connect() as conn:
-                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0013_phase_q2_reconcile"
+                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0014_q2_retention"
                 if start_rev in {"0008_phase_q2_cp_audit", "0009_phase_q2_cp_authz"}:
                     row = conn.execute(text("SELECT audit_scope, chain_version, content_hash FROM audit_events WHERE id = 'ev_leg'")).one()
                     assert tuple(row) == ("tenant", 1, v1_hash)
@@ -332,7 +332,7 @@ def test_e2e_historical_upgrade_and_empty_downgrade_roundtrip(
             command.downgrade(cfg, "0008_phase_q2_cp_audit")
             command.upgrade(cfg, "head")
             with engine.connect() as conn:
-                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0013_phase_q2_reconcile"
+                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0014_q2_retention"
         finally:
             engine.dispose()
     finally:
@@ -377,7 +377,7 @@ def test_e2e_reconcile_from_stamped_0011_or_0012_and_nonempty_0011_downgrade(
             command.upgrade(cfg, "head")
             command.upgrade(cfg, "head")
             with engine.connect() as conn:
-                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0013_phase_q2_reconcile"
+                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0014_q2_retention"
                 row = conn.execute(
                     text("SELECT nonce_hash, used_at IS NOT NULL FROM control_plane_authorizations WHERE id = 'auth_r1'")
                 ).one()

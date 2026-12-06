@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 
 from backend.db.database import Base
+from config.settings import settings
 from backend.db.models import (
     AnalystUser,
     ComplianceExport,
@@ -550,7 +551,9 @@ def _replace_dsn_db(dsn: str, db_name: str) -> str:
     return urlunparse(parsed._replace(path=f"/{db_name}"))
 
 
-def test_pg16_retention_migration_rls_immutability_and_legacy_hold():
+def test_pg16_retention_migration_rls_immutability_and_legacy_hold(
+    monkeypatch: pytest.MonkeyPatch,
+):
     pg16_dsn = os.environ.get("GUARDAXIS_TEST_PG16_DSN", "").strip()
     if not pg16_dsn:
         pytest.skip("GUARDAXIS_TEST_PG16_DSN not set; PG16 retention schema integration tests skipped.")
@@ -561,7 +564,11 @@ def test_pg16_retention_migration_rls_immutability_and_legacy_hold():
         conn.execute(text(f'CREATE DATABASE "{temp_db}"'))
 
     db_dsn = _replace_dsn_db(pg16_dsn, temp_db)
+    async_dsn = db_dsn.replace("postgresql://", "postgresql+asyncpg://", 1)
+    engine = None
     try:
+        monkeypatch.setattr(settings, "MIGRATION_DATABASE_URL", async_dsn)
+        monkeypatch.setattr(settings, "DATABASE_URL", async_dsn)
         cfg = Config("alembic.ini")
         cfg.set_main_option("sqlalchemy.url", db_dsn)
         command.upgrade(cfg, "0013_phase_q2_reconcile")
@@ -768,6 +775,8 @@ def test_pg16_retention_migration_rls_immutability_and_legacy_hold():
         command.downgrade(cfg, "0013_phase_q2_reconcile")
         command.upgrade(cfg, "head")
     finally:
+        if engine is not None:
+            engine.dispose()
         with admin_engine.connect() as conn:
             conn.execute(
                 text(
