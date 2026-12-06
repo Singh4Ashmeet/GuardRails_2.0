@@ -423,6 +423,10 @@ class OpenBaoTransitClient:
             return cached
         return self._authenticate(context)
 
+    def verify_runtime_identity(self, context: AuthenticatedTenantContext) -> None:
+        """Authenticate and verify remote OpenBao Entity ID, policies, and role binding."""
+        self._get_runtime_token(context)
+
     def encrypt_bytes(self, context: AuthenticatedTenantContext, plaintext: bytes) -> str:
         """Encrypt plaintext bytes under the authenticated tenant's OpenBao Transit KEK."""
         self._validate_context(context)

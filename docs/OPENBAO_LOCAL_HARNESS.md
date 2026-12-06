@@ -89,3 +89,13 @@ docker compose -f infra/openbao/compose.yaml start
 After restarting, OpenBao returns in a **sealed** state and retains initialization state in the `guardaxis_openbao_raft_data` volume; run `bao operator unseal` again with the preserved quorum of shares.
 
 > **Warning (Volume Reset):** Running `docker compose -f infra/openbao/compose.yaml down -v` **permanently destroys** the `guardaxis_openbao_raft_data` volume, including its current Shamir initialization and all stored OpenBao data. Use only for disposable local resets when no data needs preservation.
+
+## 6. AppRole Credential File Permissions (Windows NTFS ACL Prerequisite)
+
+When running `SecretFileCredentialProvider` (`OPENBAO_APPROLE_SECRET_FILE`):
+- On Linux/POSIX hosts, `SecretFileCredentialProvider` programmatically rejects symlinks, non-regular files, and files with group/world permissions (`0o077`).
+- On **Windows**, POSIX mode bits do not reflect NTFS permissions, and `SecretFileCredentialProvider` **does not programmatically verify NTFS ACLs**.
+- **Required Windows operator action:** Before starting GuardAxis on Windows, configure restrictive NTFS ACLs on the `OPENBAO_APPROLE_SECRET_FILE`:
+  1. Disable ACL inheritance (`/inheritance:r`).
+  2. Remove broad `Users`, `Authenticated Users`, and `Everyone` access.
+  3. Grant read access (`R`) solely to the dedicated service account running GuardAxis (and `SYSTEM` / `Administrators` only if operationally required).

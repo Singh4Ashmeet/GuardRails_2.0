@@ -7,6 +7,7 @@ This is a newly reconstructed module, not a recovered historical file.
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import tempfile
 from pathlib import Path
@@ -63,6 +64,13 @@ class Settings(BaseSettings):
     ENABLE_RESPONSE_ENCRYPTION: bool = False
     ENCRYPTION_HEADER_NAME: str = "x-guardaxis-encrypt"
     EXPORT_ENCRYPTION_SECRET: str = ""
+
+    # OpenBao Runtime Transit Custody (Q2.1.3.5)
+    OPENBAO_ENABLED: bool = False
+    OPENBAO_BASE_URL: str = ""
+    OPENBAO_ENVIRONMENT: str = ""
+    OPENBAO_CA_CERT_PATH: str | None = None
+    OPENBAO_APPROLE_SECRET_FILE: str | None = None
 
     # Rate Limiting / Cache / Streaming
     RATE_LIMIT_MAX_REQUESTS: int = Field(default=30, gt=0)
@@ -187,6 +195,20 @@ class Settings(BaseSettings):
             raise ValueError("PASS_THRESHOLD cannot exceed ESCALATE_THRESHOLD.")
         if self.ESCALATE_THRESHOLD > self.BLOCK_THRESHOLD:
             raise ValueError("ESCALATE_THRESHOLD cannot exceed BLOCK_THRESHOLD.")
+
+        if self.OPENBAO_ENABLED:
+            base_url = self.OPENBAO_BASE_URL.strip()
+            if not base_url or not base_url.lower().startswith("https://"):
+                raise ValueError("OPENBAO_BASE_URL must be a non-empty https:// URL when OPENBAO_ENABLED is true.")
+            bao_env = self.OPENBAO_ENVIRONMENT.strip()
+            if not re.fullmatch(r"[a-z0-9_-]{1,32}", bao_env):
+                raise ValueError("OPENBAO_ENVIRONMENT must match ^[a-z0-9_-]{1,32}$ when OPENBAO_ENABLED is true.")
+            if self.OPENBAO_CA_CERT_PATH is not None and self.OPENBAO_CA_CERT_PATH.strip():
+                if not Path(self.OPENBAO_CA_CERT_PATH.strip()).is_file():
+                    raise ValueError("OPENBAO_CA_CERT_PATH must point to an existing CA certificate file.")
+            secret_file = (self.OPENBAO_APPROLE_SECRET_FILE or "").strip()
+            if not secret_file:
+                raise ValueError("OPENBAO_APPROLE_SECRET_FILE must be set when OPENBAO_ENABLED is true.")
 
         return self
 
