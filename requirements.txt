@@ -16,3 +16,4 @@ reportlab==4.2.0
 prometheus-client==0.20.0
 cryptography==42.0.8
 pwdlib[argon2]==0.4.2
+regex==2026.5.9

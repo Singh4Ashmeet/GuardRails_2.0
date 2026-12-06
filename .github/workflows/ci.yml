@@ -42,7 +42,7 @@ jobs:
         run: python -m compileall -q backend config
 
       - name: Run backend test suite
-        run: pytest backend/tests -v -rs --timeout=30 --timeout-method=thread --junitxml=backend-junit.xml
+        run: pytest backend/tests -vv -ra --durations=30 --timeout=30 --timeout-method=signal --junitxml=backend-junit.xml
 
       - name: Upload backend JUnit report
         if: always()
