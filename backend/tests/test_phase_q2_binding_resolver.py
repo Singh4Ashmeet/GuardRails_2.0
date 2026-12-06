@@ -126,6 +126,14 @@ def test_settings_openbao_enabled_validation(tmp_path: Path) -> None:
     assert s_on.OPENBAO_ENABLED is True
 
 
+def _write_secret_file(path: Path, content: str) -> Path:
+    """Write a temporary credential file with restrictive 0600 permissions on POSIX."""
+    path.write_text(content, encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(path, 0o600)
+    return path
+
+
 def test_secret_file_provider_validation_redaction_and_rotation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -153,23 +161,33 @@ def test_secret_file_provider_validation_redaction_and_rotation(
         SecretFileCredentialProvider(sym_path).get_secret_id("bind_1")
     monkeypatch.undo()
 
-    malformed = tmp_path / "malformed.json"
-    malformed.write_text("{not-json", encoding="utf-8")
+    malformed = _write_secret_file(tmp_path / "malformed.json", "{not-json")
     with pytest.raises(OpenBaoAuthenticationError, match="Failed to read or parse"):
         SecretFileCredentialProvider(malformed).get_secret_id("bind_1")
 
-    root_tok_file = tmp_path / "root.json"
-    root_tok_file.write_text(json.dumps({"root_token": "hvs.forbidden"}), encoding="utf-8")
+    root_tok_file = _write_secret_file(
+        tmp_path / "root.json",
+        json.dumps({"root_token": "hvs.forbidden"}),
+    )
     with pytest.raises(OpenBaoAuthenticationError, match="root_token"):
         SecretFileCredentialProvider(root_tok_file).get_secret_id("bind_1")
 
     sec_val = "super-secret-approle-id-value"
-    sec_file = tmp_path / "secrets.json"
-    sec_file.write_text(json.dumps({"bindings": {"bind_1": sec_val}}), encoding="utf-8")
+    sec_file = _write_secret_file(
+        tmp_path / "secrets.json",
+        json.dumps({"bindings": {"bind_1": sec_val}}),
+    )
     provider = SecretFileCredentialProvider(sec_file)
 
     assert provider.get_secret_id("bind_1") == sec_val
     assert sec_val not in repr(provider)
+
+    if os.name != "nt":
+        permissive = tmp_path / "permissive.json"
+        permissive.write_text(json.dumps({"bindings": {"bind_1": sec_val}}), encoding="utf-8")
+        os.chmod(permissive, 0o644)
+        with pytest.raises(OpenBaoAuthenticationError, match="overly permissive"):
+            SecretFileCredentialProvider(permissive).get_secret_id("bind_1")
 
     # Missing binding credential fails closed without leaking other secrets
     with pytest.raises(OpenBaoAuthenticationError) as exc_info:
@@ -178,14 +196,16 @@ def test_secret_file_provider_validation_redaction_and_rotation(
 
     # Credential rotation on disk takes effect immediately (no indefinite cache)
     new_sec = "rotated-secret-approle-id-value"
-    sec_file.write_text(json.dumps({"bindings": {"bind_1": new_sec}}), encoding="utf-8")
+    _write_secret_file(sec_file, json.dumps({"bindings": {"bind_1": new_sec}}))
     assert provider.get_secret_id("bind_1") == new_sec
 
 
 def test_binding_resolver_lifecycle_states_and_openbao_identity(tmp_path: Path) -> None:
     sec_val = "secret_id_org_a"
-    sec_file = tmp_path / "approle.json"
-    sec_file.write_text(json.dumps({"bindings": {"bind_a": sec_val}}), encoding="utf-8")
+    sec_file = _write_secret_file(
+        tmp_path / "approle.json",
+        json.dumps({"bindings": {"bind_a": sec_val}}),
+    )
     secret_provider = SecretFileCredentialProvider(sec_file)
     resolver = DatabaseTenantBindingResolver(secret_provider)
     ctx = AuthenticatedTenantContext(tenant_id="org_a", environment="dev")
@@ -376,8 +396,10 @@ def test_pg16_rls_isolation_and_no_secret_id_persistence(
 
     sec_a = "pg16-secret-a"
     sec_b = "pg16-secret-b"
-    sec_file = tmp_path / "pg16_approle.json"
-    sec_file.write_text(json.dumps({"bindings": {"bind_pg_a": sec_a, "bind_pg_b": sec_b}}), encoding="utf-8")
+    sec_file = _write_secret_file(
+        tmp_path / "pg16_approle.json",
+        json.dumps({"bindings": {"bind_pg_a": sec_a, "bind_pg_b": sec_b}}),
+    )
 
     async def _run() -> None:
         monkeypatch.setattr(settings, "MIGRATION_DATABASE_URL", async_admin_dsn)
