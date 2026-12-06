@@ -720,10 +720,19 @@ def test_pg16_retention_migration_rls_immutability_and_legacy_hold(
                     {"digest": digest, "ret": now + timedelta(days=30), "now": now},
                 )
 
-        # 6, 7, 8, 9, 11, 12. Control-plane grants, immutability trigger, composite FK, RESTRICT, reconciliation
+        # 6, 7, 8, 9, 11, 12. Least-privilege column grants, immutability trigger, composite FK, RESTRICT, reconciliation
         with engine.begin() as conn:
             conn.execute(text("SET LOCAL ROLE guardaxis_control_plane"))
-            # Immutability trigger blocks provenance change
+            # Column-level UPDATE grant denies provenance column updates at privilege layer
+            with pytest.raises(Exception, match="permission denied"):
+                with conn.begin_nested():
+                    conn.execute(
+                        text("UPDATE public.compliance_exports SET content_digest = :d WHERE id = 'exp_pg_a'"),
+                        {"d": _sha256_hex()},
+                    )
+
+        with engine.begin() as conn:
+            # Privileged migration/owner connection has UPDATE, so immutability trigger enforces provenance protection
             with pytest.raises(Exception, match="immutable"):
                 conn.execute(
                     text("UPDATE public.compliance_exports SET content_digest = :d WHERE id = 'exp_pg_a'"),
