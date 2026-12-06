@@ -230,6 +230,7 @@ jobs:
       - name: Scan tracked files for secrets and forbidden artifacts
         run: |
           python - <<'EOF'
+          import os
           import re
           import subprocess
           from pathlib import Path
@@ -238,7 +239,9 @@ jobs:
           forbidden_names = (".env", ".sqlite3", ".db", ".pem", ".key")
           for path in tracked:
               lower = path.lower()
-              if lower.endswith(forbidden_names) or "/.env" in lower:
+              base = os.path.basename(lower)
+              is_env_secret = base == ".env" or (base.startswith(".env.") and not base.endswith(".example"))
+              if lower.endswith(forbidden_names) or is_env_secret:
                   raise AssertionError(f"Forbidden sensitive/local file tracked: {path}")
 
           patterns = [
