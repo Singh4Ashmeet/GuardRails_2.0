@@ -14,12 +14,13 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   backend:
     name: Backend Unit & API Tests
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -35,13 +36,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install asyncpg==0.30.0 psycopg2-binary==2.9.10
+          pip install asyncpg==0.30.0 psycopg2-binary==2.9.10 pytest-timeout==2.3.1
 
       - name: Compile-check backend and config
         run: python -m compileall -q backend config
 
       - name: Run backend test suite
-        run: pytest backend/tests -rs --junitxml=backend-junit.xml
+        run: pytest backend/tests -v -rs --timeout=30 --timeout-method=thread --junitxml=backend-junit.xml
 
       - name: Upload backend JUnit report
         if: always()
@@ -54,6 +55,7 @@ jobs:
   postgres-integration:
     name: PostgreSQL 16 & Redis Integration
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     services:
       postgres:
         image: postgres:16-alpine
@@ -116,6 +118,7 @@ jobs:
   migration-validation:
     name: Alembic Migration Graph & Fresh Upgrade
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     services:
       postgres:
         image: postgres:16-alpine
@@ -192,6 +195,7 @@ jobs:
   frontend:
     name: Frontend Lint & Production Build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: frontend
@@ -218,6 +222,7 @@ jobs:
   security-hygiene:
     name: Secret & Hygiene Scan
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
