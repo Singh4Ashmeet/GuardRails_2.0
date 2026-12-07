@@ -159,7 +159,7 @@ jobs:
           out = subprocess.check_output(["alembic", "heads"], text=True).strip().splitlines()
           print("Alembic heads:", out)
           assert len(out) == 1, f"Expected single Alembic head, got {out}"
-          assert out[0].startswith("0014_q2_retention"), f"Unexpected head: {out[0]}"
+          assert out[0].startswith("0015_q2_binding_lock_helper"), f"Unexpected head: {out[0]}"
           EOF
 
       - name: Provision protected roles and upgrade fresh PG16 DB to head

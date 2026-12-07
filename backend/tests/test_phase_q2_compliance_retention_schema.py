@@ -610,13 +610,14 @@ def test_pg16_retention_migration_rls_immutability_and_legacy_hold(
                 {"now": now},
             )
 
-        # Upgrade to 0014 head
-        command.upgrade(cfg, "head")
-
-        # Verify alembic_version.version_num updated to 0014_q2_retention
+        # Upgrade to 0014_q2_retention and verify alembic_version.version_num
+        command.upgrade(cfg, "0014_q2_retention")
         with engine.begin() as conn:
             ver_num = conn.execute(text("SELECT version_num FROM public.alembic_version")).scalar_one()
             assert ver_num == "0014_q2_retention"
+
+        # Upgrade to head (0015_q2_binding_lock_helper)
+        command.upgrade(cfg, "head")
 
         # 10. Binding-level legacy hold backfill protects existing bindings without fabricated key versions
         with engine.begin() as conn:

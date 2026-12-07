@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.db.models import OpenBaoCluster, TenantOpenBaoBinding
@@ -210,6 +210,8 @@ class DatabaseTenantBindingResolver:
         self,
         db: AsyncSession,
         context: AuthenticatedTenantContext,
+        *,
+        lock_for_share: bool = False,
     ) -> ResolvedTenantBinding:
         if not isinstance(context, AuthenticatedTenantContext):
             raise OpenBaoValidationError("AuthenticatedTenantContext is required.")
@@ -239,8 +241,119 @@ class DatabaseTenantBindingResolver:
         if binding.status != "active" or cluster.status != "active":
             raise OpenBaoAuthorizationError("OpenBao binding or cluster is not active.")
 
+        if lock_for_share:
+            bind = db.get_bind() if hasattr(db, "get_bind") else None
+            if bind is not None and bind.dialect.name == "postgresql":
+                locked = (
+                    await db.execute(
+                        text(
+                            "SELECT public.fn_lock_active_binding_for_share("
+                            "CAST(:tenant_id AS varchar), CAST(:binding_id AS varchar))"
+                        ),
+                        {"tenant_id": context.tenant_id, "binding_id": binding.id},
+                    )
+                ).scalar_one()
+                if not locked:
+                    raise OpenBaoAuthorizationError(
+                        "OpenBao binding is no longer active for export."
+                    )
+
         expected_key_name = build_transit_key_name(context)
         if binding.transit_key_name != expected_key_name:
+            raise OpenBaoAuthorizationError("Resolved OpenBao binding transit_key_name mismatch.")
+        if not binding.approle_role_id or not binding.approle_role_id.strip():
+            raise OpenBaoAuthorizationError("Resolved OpenBao binding missing approle_role_id.")
+        if not binding.openbao_entity_id or not binding.openbao_entity_id.strip():
+            raise OpenBaoAuthorizationError("Resolved OpenBao binding missing openbao_entity_id.")
+
+        return ResolvedTenantBinding(
+            binding_id=binding.id,
+            tenant_id=binding.tenant_id,
+            cluster_id=cluster.id,
+            cluster_key=cluster.cluster_key,
+            environment=cluster.environment,
+            openbao_cluster_id=cluster.openbao_cluster_id,
+            transit_mount=cluster.transit_mount,
+            openbao_entity_id=binding.openbao_entity_id,
+            approle_name=binding.approle_name,
+            approle_role_id=binding.approle_role_id,
+            transit_key_name=binding.transit_key_name,
+        )
+
+    async def resolve_binding_for_decrypt(
+        self,
+        db: AsyncSession,
+        context: AuthenticatedTenantContext,
+        *,
+        binding_id: str,
+        cluster_id: str,
+        transit_key_name: str,
+    ) -> ResolvedTenantBinding:
+        """
+        Resolve a tenant binding strictly for decrypt-only operations.
+
+        Allowed binding statuses:
+        - 'active' on an 'active' cluster.
+        - 'cleanup_pending' on an 'active' or 'draining' cluster ONLY when a
+          non-deprovisioned rotation successor exists (migrated_from_binding_id == binding.id).
+
+        Explicitly rejected: 'pending', 'rotating', 'suspended', 'cleanup_verified',
+        'deprovisioned', non-rotated 'cleanup_pending', and 'retired' clusters.
+        """
+        if not isinstance(context, AuthenticatedTenantContext):
+            raise OpenBaoValidationError("AuthenticatedTenantContext is required.")
+        if not isinstance(binding_id, str) or not binding_id.strip():
+            raise OpenBaoValidationError("binding_id is required for historical decryption.")
+        if not isinstance(cluster_id, str) or not cluster_id.strip():
+            raise OpenBaoValidationError("cluster_id is required for historical decryption.")
+        if not isinstance(transit_key_name, str) or not transit_key_name.strip():
+            raise OpenBaoValidationError("transit_key_name is required for historical decryption.")
+
+        stmt = (
+            select(TenantOpenBaoBinding, OpenBaoCluster)
+            .join(OpenBaoCluster, TenantOpenBaoBinding.cluster_id == OpenBaoCluster.id)
+            .where(TenantOpenBaoBinding.id == binding_id.strip())
+            .where(TenantOpenBaoBinding.tenant_id == context.tenant_id)
+            .where(OpenBaoCluster.id == cluster_id.strip())
+            .where(OpenBaoCluster.environment == context.environment)
+        )
+        rows = (await db.execute(stmt)).all()
+        if not rows:
+            raise OpenBaoAuthorizationError(
+                "Referenced OpenBao binding not found for authenticated tenant."
+            )
+        if len(rows) > 1:
+            raise OpenBaoAuthorizationError("Ambiguous OpenBao binding lookup.")
+
+        binding, cluster = rows[0]
+        if binding.tenant_id != context.tenant_id or cluster.environment != context.environment:
+            raise OpenBaoAuthorizationError("Resolved OpenBao binding failed tenant/environment verification.")
+
+        if binding.status == "active":
+            if cluster.status != "active":
+                raise OpenBaoAuthorizationError("OpenBao cluster is not active.")
+        elif binding.status == "cleanup_pending":
+            if cluster.status not in ("active", "draining"):
+                raise OpenBaoAuthorizationError("Historical OpenBao cluster is retired.")
+            successor_stmt = (
+                select(TenantOpenBaoBinding.id)
+                .where(TenantOpenBaoBinding.tenant_id == context.tenant_id)
+                .where(TenantOpenBaoBinding.migrated_from_binding_id == binding.id)
+                .where(TenantOpenBaoBinding.status.in_(("active", "cleanup_pending")))
+                .limit(1)
+            )
+            successor = (await db.execute(successor_stmt)).scalar_one_or_none()
+            if successor is None:
+                raise OpenBaoAuthorizationError(
+                    "Historical OpenBao binding is not a retained rotation predecessor."
+                )
+        else:
+            raise OpenBaoAuthorizationError(
+                f"OpenBao binding status {binding.status!r} is not permitted for decryption."
+            )
+
+        expected_key_name = build_transit_key_name(context)
+        if binding.transit_key_name != expected_key_name or transit_key_name.strip() != expected_key_name:
             raise OpenBaoAuthorizationError("Resolved OpenBao binding transit_key_name mismatch.")
         if not binding.approle_role_id or not binding.approle_role_id.strip():
             raise OpenBaoAuthorizationError("Resolved OpenBao binding missing approle_role_id.")

@@ -33,6 +33,7 @@ from backend.middleware.auth import require_operator_identity
 from backend.middleware.rbac import RoleContext, require_any_role, validate_role, validate_roles
 from backend.security.passwords import hash_password
 from backend.services.compliance_export import compliance_exporter
+from backend.services.openbao_client import OpenBaoError
 from backend.services.circuit_breaker import llm_circuit_breaker
 from backend.services.metric_collector import metric_collector
 from backend.services.redis_manager import SessionStoreUnavailableError, redis_manager
@@ -687,17 +688,32 @@ async def export_audit_report(
 @router.get("/export/evidence/{conv_id}")
 async def export_evidence(
     conv_id: str,
+    retention_until: str | None = Query(default=None),
     identity: RoleContext = Depends(require_any_role("ADMIN", "AUDITOR")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
+    resolved_retention = (
+        datetime.fromisoformat(retention_until)
+        if retention_until
+        else datetime.now(timezone.utc) + timedelta(days=365)
+    )
+    if resolved_retention.tzinfo is None:
+        resolved_retention = resolved_retention.replace(tzinfo=timezone.utc)
     try:
         artifact = await compliance_exporter.export_conversation_evidence(
             db,
             conversation_id=conv_id,
             tenant_id=identity.tenant_id,
+            created_by_analyst_id=identity.analyst_id,
+            retention_until=resolved_retention,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail="Conversation not found.") from exc
+    except OpenBaoError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Tenant encryption service unavailable.",
+        ) from exc
     return Response(
         content=artifact.getvalue(),
         media_type="application/json",
@@ -708,10 +724,16 @@ async def export_evidence(
 @router.post("/export/evidence/{conv_id}")
 async def export_evidence_post(
     conv_id: str,
+    retention_until: str | None = Query(default=None),
     identity: RoleContext = Depends(require_any_role("ADMIN", "AUDITOR")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
-    return await export_evidence(conv_id=conv_id, identity=identity, db=db)
+    return await export_evidence(
+        conv_id=conv_id,
+        retention_until=retention_until,
+        identity=identity,
+        db=db,
+    )
 
 
 @router.post("/audit-log/export")
