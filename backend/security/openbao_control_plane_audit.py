@@ -66,6 +66,7 @@ _ALLOWED_BINDING_TRANSITIONS: dict[tuple[str, str], str] = {
 }
 
 
+
 class ControlPlaneAuthorizationError(PermissionError):
     """Raised when the initiating actor is invalid, inactive, or not a platform admin."""
 
@@ -462,6 +463,15 @@ async def transition_tenant_binding(
         )
         raise ControlPlaneLifecycleError("Binding does not belong to the specified tenant.")
 
+    if new_status == "active" and (
+        binding.provisioning_state != "verified"
+        or binding.verified_at is None
+        or not binding.provisioning_config_digest
+    ):
+        raise ControlPlaneLifecycleError(
+            "Binding must complete authoritative OpenBao provisioning before activation."
+        )
+
     event_type = _ALLOWED_BINDING_TRANSITIONS.get((binding.status, new_status))
     if event_type is None:
         authorization_nonce = await _request_authorization_from_broker(
@@ -526,7 +536,13 @@ async def transition_tenant_binding(
             "correlation_id": correlation_id,
         },
     )
-    return binding, receipt
+    return binding, AuditAppendReceipt(
+        event_id=receipt.event_id,
+        prev_hash=receipt.prev_hash,
+        content_hash=receipt.content_hash,
+        chain_seq=receipt.chain_seq,
+        previous_status=prev_status,
+    )
 
 
 async def initiate_binding_rotation(
@@ -617,6 +633,12 @@ async def complete_binding_rotation(
         or new_b.status != "rotating"
     ):
         raise ControlPlaneLifecycleError("Invalid source/destination binding state for rotation cutover.")
+    if (
+        new_b.provisioning_state != "verified"
+        or new_b.verified_at is None
+        or not new_b.provisioning_config_digest
+    ):
+        raise ControlPlaneLifecycleError("Rotating binding must complete authoritative OpenBao provisioning before cutover.")
 
     authorization_nonce = await _request_authorization_from_broker(
         session_token=session_token,
@@ -692,6 +714,43 @@ async def record_binding_verification_failure(
             "reason": reason[:200],
             "outcome": "failed",
             "correlation_id": correlation_id,
+        },
+    )
+
+
+async def record_binding_provisioned(
+    db: AsyncSession,
+    *,
+    session_token: str,
+    binding: TenantOpenBaoBinding,
+    operation_id: str,
+) -> AuditAppendReceipt:
+    """Append the canonical activation event for a successfully verified binding.
+
+    The event is emitted before activation and carries only non-secret evidence.
+    The database transaction is rolled back if the audit append fails; remote
+    provisioning is safe to retry because the provisioning client is idempotent.
+    """
+    authorization_nonce = await _request_authorization_from_broker(
+        session_token=session_token,
+        operation_type="openbao_binding_activated",
+        tenant_id=binding.tenant_id,
+    )
+    return await _append_control_plane_audit(
+        db,
+        audit_scope="tenant",
+        tenant_id=binding.tenant_id,
+        authorization_nonce=authorization_nonce,
+        event_type="openbao_binding_activated",
+        cluster_id=binding.cluster_id,
+        binding_id=binding.id,
+        details={
+            "binding_id": binding.id,
+            "operation_id": operation_id,
+            "previous_status": binding.status,
+            "new_status": binding.status,
+            "phase": "provisioned",
+            "outcome": "success",
         },
     )
 

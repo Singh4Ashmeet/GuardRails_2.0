@@ -22,12 +22,16 @@ from backend.services.openbao_client import (
     OpenBaoTransportError,
 )
 
-CA_CERT_PATH = Path("D:/GuardAxis/infra/openbao/tls/ca.crt")
+CA_CERT_PATH = Path(os.environ.get("GUARDAXIS_OPENBAO_CA_CERT", "infra/openbao/tls/ca.crt"))
+OPENBAO_BASE_URL = os.environ.get("GUARDAXIS_OPENBAO_URL", "https://127.0.0.1:8200")
 DPAPI_CRED_PATH = Path(os.environ.get("LOCALAPPDATA", "")) / "GuardAxis" / "openbao-local-init.dpapi"
 
 
 def _load_local_root_token_for_test_control_plane() -> str | None:
-    """Decrypt local DPAPI bootstrap token in-memory for test Secret ID minting & cleanup."""
+    """Load the disposable CI provisioning token or local DPAPI token in-memory."""
+    ci_token = os.environ.get("GUARDAXIS_TEST_OPENBAO_TOKEN", "").strip()
+    if ci_token:
+        return ci_token
     if sys.platform != "win32" or not DPAPI_CRED_PATH.is_file() or not CA_CERT_PATH.is_file():
         return None
     ps = (
@@ -56,7 +60,7 @@ def _openbao_is_healthy() -> bool:
         return False
     ctx = ssl.create_default_context(cafile=str(CA_CERT_PATH))
     try:
-        with httpx.Client(base_url="https://127.0.0.1:8200", verify=ctx, timeout=2.0) as c:
+        with httpx.Client(base_url=OPENBAO_BASE_URL, verify=ctx, timeout=2.0) as c:
             r = c.get("/v1/sys/health")
             return r.status_code == 200 and r.json().get("sealed") is False
     except Exception:
@@ -72,7 +76,7 @@ class _LocalHarnessControlPlaneProvider:
         self._mint_count = 0
         ctx = ssl.create_default_context(cafile=str(CA_CERT_PATH))
         self._admin_http = httpx.Client(
-            base_url="https://127.0.0.1:8200",
+            base_url=OPENBAO_BASE_URL,
             verify=ctx,
             timeout=5.0,
             headers={"X-Vault-Token": root_token},
@@ -124,7 +128,7 @@ def live_control_plane():
 
 def test_live_openbao_tenant_isolation_and_lifecycle(live_control_plane: _LocalHarnessControlPlaneProvider) -> None:
     cfg = OpenBaoConfig(
-        base_url="https://127.0.0.1:8200",
+            base_url=OPENBAO_BASE_URL,
         environment="local-dev",
         ca_cert_path=CA_CERT_PATH,
     )
@@ -149,7 +153,7 @@ def test_live_openbao_tenant_isolation_and_lifecycle(live_control_plane: _LocalH
             alpha_token = client._cache[("local-dev", "tenant-alpha")].token
             beta_token = client._cache[("local-dev", "tenant-beta")].token
             ssl_ctx = ssl.create_default_context(cafile=str(CA_CERT_PATH))
-            with httpx.Client(base_url="https://127.0.0.1:8200", verify=ssl_ctx, timeout=5.0) as raw:
+            with httpx.Client(base_url=OPENBAO_BASE_URL, verify=ssl_ctx, timeout=5.0) as raw:
                 r7 = raw.post(
                     "/v1/transit/encrypt/local-dev--tenant-beta--kek",
                     json={"plaintext": base64.b64encode(pt_alpha).decode()},
@@ -196,7 +200,7 @@ def test_live_openbao_tenant_isolation_and_lifecycle(live_control_plane: _LocalH
 
 def test_live_openbao_invalid_credentials_and_unavailable(live_control_plane: _LocalHarnessControlPlaneProvider) -> None:
     cfg = OpenBaoConfig(
-        base_url="https://127.0.0.1:8200",
+        base_url=OPENBAO_BASE_URL,
         environment="local-dev",
         ca_cert_path=CA_CERT_PATH,
     )

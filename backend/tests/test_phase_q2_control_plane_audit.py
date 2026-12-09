@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import sys
+from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -40,6 +41,7 @@ from backend.security.openbao_control_plane_audit import (
     update_openbao_cluster_status,
 )
 from config.settings import settings
+from backend.tests.pg_fixture import role_dsn
 
 SHARED_HASH_VECTORS: list[tuple[str, str | None, str, dict[str, object]]] = [
     ("tenant", "org_a", "openbao_binding_created", {"binding_id": "b1", "outcome": "success"}),
@@ -219,6 +221,10 @@ def test_sqlite_control_plane_lifecycle_authz_and_rollback(tmp_path: Path, monke
                     approle_role_id="rid_1",
                     transit_key_name="local-dev--org_a--kek",
                 )
+                b1.provisioning_state = "verified"
+                b1.provisioning_config_digest = "c" * 64
+                b1.verified_at = datetime.now(timezone.utc)
+                await db.flush()
 
                 await record_binding_verification_failure(
                     db,
@@ -262,6 +268,10 @@ def test_sqlite_control_plane_lifecycle_authz_and_rollback(tmp_path: Path, monke
                     new_approle_role_id="rid_2",
                     new_transit_key_name="local-dev--org_a--kek",
                 )
+                b2.provisioning_state = "verified"
+                b2.provisioning_config_digest = "b" * 64
+                b2.verified_at = datetime.now(timezone.utc)
+                await db.flush()
 
                 await complete_binding_rotation(
                     db,
@@ -359,26 +369,41 @@ def test_postgres_0011_auth_broker_privileges_and_adversarial(
 ) -> None:
     """Adversarial PostgreSQL tests for the authorization broker architecture."""
     mig_dsn, app_dsn, cp_dsn, broker_dsn = _require_pg_dsns()
+    admin_dsn = os.environ.get("GUARDAXIS_TEST_PG_ADMIN_DSN", "").strip() or mig_dsn
     sync_mig = mig_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
+    sync_admin = admin_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
     sync_app = app_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
     sync_cp = cp_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
     sync_broker = broker_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
 
-    monkeypatch.setattr(settings, "MIGRATION_DATABASE_URL", mig_dsn)
+    monkeypatch.setattr(settings, "MIGRATION_DATABASE_URL", admin_dsn)
     monkeypatch.setattr(settings, "DATABASE_URL", app_dsn)
 
     cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
-    cfg.set_main_option("sqlalchemy.url", sync_mig)
+    cfg.set_main_option("sqlalchemy.url", sync_admin)
 
     # Upgrade to 0007, seed historical v1 AuditEvent, then upgrade through 0011
     command.upgrade(cfg, "0007_phase_q2_openbao_bindings")
 
-    mig_engine = create_engine(sync_mig)
+    mig_engine = create_engine(sync_admin)
     app_engine = create_engine(sync_app)
     cp_engine = create_engine(sync_cp)
     broker_engine = create_engine(sync_broker)
 
     try:
+        # The release gate runs this file after other suites against the same
+        # disposable database.  Clear only application tables (never the
+        # migration ledger) so this test has deterministic, isolated seeds.
+        with mig_engine.begin() as conn:
+            table_names = conn.execute(
+                text(
+                    "SELECT tablename FROM pg_tables "
+                    "WHERE schemaname = 'public' AND tablename <> 'alembic_version'"
+                )
+            ).scalars().all()
+            for table_name in table_names:
+                conn.exec_driver_sql(f'TRUNCATE TABLE public."{table_name}" CASCADE')
+
         hist_details = {"conv_id": "conv_hist", "reason": "legacy_v1"}
         hist_hash = compute_audit_event_hash_v1(
             prev_hash=GENESIS_HASH,
@@ -615,7 +640,7 @@ def test_postgres_0011_auth_broker_privileges_and_adversarial(
             assert conn.execute(text("SELECT id FROM audit_events")).all() == []
 
         # 15. Downgrade safety
-        with pytest.raises(RuntimeError, match="Cannot downgrade 0008"):
+        with pytest.raises(RuntimeError, match="Cannot downgrade 0009"):
             command.downgrade(cfg, "0007_phase_q2_openbao_bindings")
     finally:
         mig_engine.dispose()
@@ -760,6 +785,102 @@ def test_update_cluster_status_returns_actual_previous_status_and_never_hash(
     asyncio.run(_run())
 
 
+def test_binding_transition_response_separates_status_from_audit_hash_and_rolls_back_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The transition response reports business state, while rejected transitions persist no partial changes."""
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from backend.db.database import get_db
+    from backend.db.models import OpenBaoCluster, TenantOpenBaoBinding
+    from backend.middleware.rbac import RoleContext
+    from backend.routers import control_plane as cp_router
+    from backend.security import openbao_control_plane_audit as cp_svc
+
+    async def _run() -> None:
+        engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+        async with maker() as s:
+            s.add(Organization(id="org_transition", slug="transition", name="Transition", status="active"))
+            s.add(OpenBaoCluster(
+                id="cl_transition", cluster_key="transition", environment="dev",
+                openbao_cluster_id="bao-transition", approle_mount_accessor="auth-transition",
+                transit_mount="transit", status="active",
+            ))
+            await s.flush()
+            s.add(TenantOpenBaoBinding(
+                id="b_transition", tenant_id="org_transition", cluster_id="cl_transition",
+                openbao_entity_id="entity-transition", approle_name="role-transition",
+                approle_role_id="rid-transition", transit_key_name="key-transition", status="pending",
+            ))
+            await s.commit()
+
+        monkeypatch.setattr(cp_svc, "_request_authorization_from_broker", AsyncMock(return_value="test-actor"))
+        app = FastAPI()
+        app.include_router(cp_router.router)
+
+        async def _override_db():
+            async with maker() as s:
+                yield s
+
+        async def _override_admin():
+            return RoleContext(
+                roles=["platform_admin"], analyst_id="test-actor", email="plat@g.local",
+                tenant_id=None, is_platform_admin=True, session_token="sess-transition",
+            )
+
+        app.dependency_overrides[get_db] = _override_db
+        app.dependency_overrides[cp_router.require_platform_admin] = _override_admin
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            blocked = await client.post("/control-plane/bindings/transition", json={
+                "binding_id": "b_transition", "expected_tenant_id": "org_transition",
+                "new_status": "active",
+            })
+            assert blocked.status_code == 422, blocked.text
+
+            async with maker() as verification_session:
+                verified = await verification_session.get(TenantOpenBaoBinding, "b_transition")
+                verified.provisioning_state = "verified"
+                verified.provisioning_config_digest = "a" * 64
+                verified.verified_at = datetime.now(timezone.utc)
+                await verification_session.commit()
+
+            response = await client.post("/control-plane/bindings/transition", json={
+                "binding_id": "b_transition", "expected_tenant_id": "org_transition",
+                "new_status": "active",
+            })
+            assert response.status_code == 200, response.text
+            body = response.json()
+            assert set(body) == {"binding_id", "previous_status", "new_status", "audit_receipt"}
+            assert body["previous_status"] == "pending"
+            assert body["new_status"] == "active"
+            assert body["audit_receipt"]["prev_hash"] == "0" * 64
+            assert body["previous_status"] != body["audit_receipt"]["prev_hash"]
+            assert len(body["audit_receipt"]["prev_hash"]) == 64
+
+            rejected = await client.post("/control-plane/bindings/transition", json={
+                "binding_id": "b_transition", "expected_tenant_id": "org_transition",
+                "new_status": "pending",
+            })
+            assert rejected.status_code == 422
+
+        async with maker() as s:
+            binding = await s.get(TenantOpenBaoBinding, "b_transition")
+            assert binding is not None and binding.status == "active"
+            events = (await s.execute(select(AuditEvent).where(AuditEvent.tenant_id == "org_transition"))).scalars().all()
+            assert len(events) == 1
+            assert events[0].details["previous_status"] == "pending"
+            assert events[0].details["new_status"] == "active"
+
+        await engine.dispose()
+
+    asyncio.run(_run())
+
+
 # --- Condition 2: Real HTTP Broker + Redis + PostgreSQL 16 integration tests ---
 
 
@@ -809,17 +930,16 @@ def test_http_broker_redis_pg16_end_to_end_and_adversarial(
         pytest.skip("GUARDAXIS_TEST_PG16_DSN not set; live PostgreSQL 16 broker integration skipped.")
     sync_admin = pg16_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
 
-    # Verify live local Redis on 127.0.0.1:6379
+    # Verify the disposable Redis endpoint supplied by the release gate.
     import redis as sync_redis
-    redis_url = "redis://127.0.0.1:6379/15"
+    redis_url = os.environ.get("REDIS_DSN", "redis://127.0.0.1:6379/15").strip()
     try:
         r_sync = sync_redis.Redis.from_url(redis_url)
         r_sync.ping()
         r_sync.flushdb()
     except Exception as exc:
-        pytest.skip(f"Local Redis unavailable on 127.0.0.1:6379/15: {exc}")
+        pytest.skip(f"Configured Redis unavailable: {exc}")
 
-    role_pw = secrets.token_urlsafe(16)
     db_name = f"guardaxis_brk_{uuid.uuid4().hex[:8]}"
     admin_eng = create_engine(sync_admin, isolation_level="AUTOCOMMIT")
     with admin_eng.connect() as conn:
@@ -849,21 +969,14 @@ def test_http_broker_redis_pg16_end_to_end_and_adversarial(
                         "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION"
                     )
                 )
-            if rname in ("guardaxis_app", "guardaxis_control_plane", "guardaxis_auth_broker"):
-                conn.execute(text(f"ALTER ROLE {rname} WITH PASSWORD :pw"), {"pw": role_pw})
 
     base_part, _, _ = sync_admin.rpartition("/")
     db_dsn = f"{base_part}/{db_name}"
     async_admin_dsn = db_dsn.replace("postgresql://", "postgresql+asyncpg://", 1)
 
-    def _role_async_dsn(role: str) -> str:
-        s = async_admin_dsn.index("://") + 3
-        a = async_admin_dsn.index("@")
-        return f"{async_admin_dsn[:s]}{role}:{role_pw}{async_admin_dsn[a:]}"
-
-    broker_dsn = _role_async_dsn("guardaxis_auth_broker")
-    cp_dsn = _role_async_dsn("guardaxis_control_plane")
-    app_dsn = _role_async_dsn("guardaxis_app")
+    broker_dsn = role_dsn("guardaxis_auth_broker", db_name)
+    cp_dsn = role_dsn("guardaxis_control_plane", db_name)
+    app_dsn = role_dsn("guardaxis_app", db_name)
     broker_api_key = secrets.token_urlsafe(24)
 
     async def _run() -> None:

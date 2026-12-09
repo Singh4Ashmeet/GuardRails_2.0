@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
+import uuid
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from backend.db.database import Base
 from backend.db.models import OpenBaoCluster, TenantOpenBaoBinding
+from backend.tests.pg_fixture import dsn_for_database
 from config.settings import settings
 
 
@@ -127,15 +129,22 @@ def _require_pg_dsns() -> tuple[str, str, str]:
 
 def test_postgres_openbao_bindings_rls_privileges_rotation_and_migration(monkeypatch: pytest.MonkeyPatch) -> None:
     mig_dsn, app_dsn, cp_dsn = _require_pg_dsns()
-    sync_mig = mig_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
-    sync_app = app_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
-    sync_cp = cp_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
+    admin_dsn = os.environ.get("GUARDAXIS_TEST_PG_ADMIN_DSN", "").strip() or mig_dsn
+    sync_admin_base = admin_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
+    temp_db = f"guardaxis_bindings_{uuid.uuid4().hex[:10]}"
+    admin_engine = create_engine(dsn_for_database(sync_admin_base, "postgres"), isolation_level="AUTOCOMMIT")
+    with admin_engine.connect() as conn:
+        conn.execute(text(f'CREATE DATABASE "{temp_db}"'))
+    sync_mig = dsn_for_database(mig_dsn.replace("postgresql+asyncpg://", "postgresql://", 1), temp_db)
+    sync_admin = dsn_for_database(sync_admin_base, temp_db)
+    sync_app = dsn_for_database(app_dsn.replace("postgresql+asyncpg://", "postgresql://", 1), temp_db)
+    sync_cp = dsn_for_database(cp_dsn.replace("postgresql+asyncpg://", "postgresql://", 1), temp_db)
 
     monkeypatch.setattr(settings, "MIGRATION_DATABASE_URL", mig_dsn)
     monkeypatch.setattr(settings, "DATABASE_URL", app_dsn)
 
     cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
-    cfg.set_main_option("sqlalchemy.url", sync_mig)
+    cfg.set_main_option("sqlalchemy.url", sync_admin)
 
     # 15. Upgrade from prior head, downgrade, and re-upgrade
     command.upgrade(cfg, "0006_phase1_3_siem_outbox")
@@ -143,7 +152,7 @@ def test_postgres_openbao_bindings_rls_privileges_rotation_and_migration(monkeyp
     command.downgrade(cfg, "0006_phase1_3_siem_outbox")
     command.upgrade(cfg, "0007_phase_q2_openbao_bindings")
 
-    mig_engine = create_engine(sync_mig)
+    mig_engine = create_engine(sync_admin)
     app_engine = create_engine(sync_app)
     cp_engine = create_engine(sync_cp)
 
@@ -361,3 +370,13 @@ def test_postgres_openbao_bindings_rls_privileges_rotation_and_migration(monkeyp
         mig_engine.dispose()
         app_engine.dispose()
         cp_engine.dispose()
+        with admin_engine.connect() as conn:
+            conn.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = :db AND pid <> pg_backend_pid()"
+                ),
+                {"db": temp_db},
+            )
+            conn.execute(text(f'DROP DATABASE IF EXISTS "{temp_db}"'))
+        admin_engine.dispose()

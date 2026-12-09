@@ -222,6 +222,7 @@ class DatabaseTenantBindingResolver:
             .where(TenantOpenBaoBinding.tenant_id == context.tenant_id)
             .where(OpenBaoCluster.environment == context.environment)
             .where(TenantOpenBaoBinding.status == "active")
+            .where(TenantOpenBaoBinding.provisioning_state == "verified")
             .where(OpenBaoCluster.status == "active")
         )
         rows = (await db.execute(stmt)).all()
@@ -238,7 +239,13 @@ class DatabaseTenantBindingResolver:
         binding, cluster = rows[0]
         if binding.tenant_id != context.tenant_id or cluster.environment != context.environment:
             raise OpenBaoAuthorizationError("Resolved OpenBao binding failed tenant/environment verification.")
-        if binding.status != "active" or cluster.status != "active":
+        if (
+            binding.status != "active"
+            or binding.provisioning_state != "verified"
+            or binding.verified_at is None
+            or not binding.provisioning_config_digest
+            or cluster.status != "active"
+        ):
             raise OpenBaoAuthorizationError("OpenBao binding or cluster is not active.")
 
         if lock_for_share:

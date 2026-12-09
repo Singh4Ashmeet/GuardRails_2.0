@@ -10,19 +10,22 @@ This document describes the GitHub Actions CI pipeline and gated Render producti
 Top-level workflow permissions are restricted to `contents: read`. `pull_request_target` is never used.
 
 ## 2. CI Jobs and Required Checks
-All five CI jobs run independently in parallel before any deployment gate:
+All CI jobs run independently in parallel before any deployment gate. The security release gate is fail-closed:
 1. **`backend`** (`Backend Unit & API Tests`):
    - Compiles `backend` and `config` (`python -m compileall -q backend config`).
    - Runs `pytest backend/tests -rs --junitxml=backend-junit.xml`.
    - Uploads `backend-junit.xml` as a build artifact.
-2. **`postgres-integration`** (`PostgreSQL 16 & Redis Integration`):
-   - Spins up disposable `postgres:16-alpine` and `redis:7-alpine` service containers.
-   - Executes `test_phase_q2_role_validation_pg16.py`, `test_phase_q2_e2e_migration_pg16.py`, and `test_phase_q2_control_plane_audit.py` with `GUARDAXIS_TEST_PG16_DSN`.
-   - Uploads `pg16-junit.xml` as a build artifact.
+2. **`postgres-integration`** (`Security Release Gate (PostgreSQL 16, Redis, OpenBao 2.7.3)`):
+   - Spins up disposable `postgres:16-alpine`, `redis:7-alpine`, and the pinned `ghcr.io/openbao/openbao:2.7.3` TLS harness.
+   - Generates ephemeral TLS material, initializes/unseals OpenBao, creates a restricted provisioning AppRole, and configures tenant fixtures. Runtime tests receive only the provisioning identity; the root token is never exported to tests.
+   - Creates independent disposable PostgreSQL role credentials for `guardaxis_migrator`, `guardaxis_app`, `guardaxis_control_plane`, and `guardaxis_auth_broker`.
+   - Runs the PostgreSQL role/RLS, migration, broker, binding, retention, export, OpenBao provisioning, and live AppRole suites.
+   - Parses the JUnit report and fails if any required test is skipped or if the report is missing. Uploads `security-gate-junit.xml` as sanitized evidence.
+   - Always tears down the OpenBao container and its ephemeral volume.
 3. **`migration-validation`** (`Alembic Migration Graph & Fresh Upgrade`):
-   - Verifies a single Alembic head (`0013_phase_q2_reconcile`).
+   - Verifies a single Alembic head (`0016_q2_binding_provisioning`).
    - Provisions isolated non-superuser PostgreSQL roles (`guardaxis_migrator`, `guardaxis_app`, `guardaxis_auth_fn_owner`, `guardaxis_control_plane`, `guardaxis_auth_broker`, `guardaxis_audit_fn_owner`) in a disposable database.
-   - Runs `alembic upgrade head` twice (fresh upgrade + idempotency check) and prints `alembic current`.
+   - Runs `alembic upgrade head` twice (fresh upgrade + idempotency check), downgrades to `0015_q2_binding_lock_helper`, re-upgrades to `0016`, and prints `alembic current`.
 4. **`frontend`** (`Frontend Lint & Production Build`):
    - Installs dependencies in `frontend/` using `npm ci` (enforcing `frontend/package-lock.json`).
    - Runs `npm run lint` (`eslint src --ext .js,.jsx`) and `npm run build` (`vite build`).
@@ -34,9 +37,10 @@ All five CI jobs run independently in parallel before any deployment gate:
 - **Node.js:** `20` (matching `frontend/Dockerfile`), using `npm` with `frontend/package-lock.json`.
 
 ## 4. Disposable Test Services
-- PostgreSQL integration and migration validation use ephemeral `postgres:16-alpine` containers with test-only credentials (`guardaxis_ci_test_pw`).
+- PostgreSQL integration and migration validation use ephemeral `postgres:16-alpine` containers with per-run, non-production credentials derived from the GitHub run ID; role passwords are cryptographically random.
 - Broker/session integration tests use an ephemeral `redis:7-alpine` container on `127.0.0.1:6379`.
 - **No production or staging credentials are used in CI.**
+- OpenBao CI uses a disposable single-node Raft volume, TLS certificates generated during the job, and a dedicated provisioning AppRole. Runtime AppRole credentials are never used for provisioning.
 
 ## 5. Render Deployment Trigger (CD)
 - **Architecture note:** GuardAxis is a monorepo containing the FastAPI backend (`backend/main.py`, started with `uvicorn backend.main:app`) and a separate Vite/React frontend (`frontend/`).
@@ -71,8 +75,19 @@ In GitHub (`Settings` → `Environments` → `production`):
 - **Disable CD trigger:** Remove or rotate `RENDER_DEPLOY_HOOK_URL` in the `production` GitHub Environment, or disable auto-deploy in the Render dashboard.
 - **Rollback:** Use Render's **Rollback to previous deploy** in the Render dashboard. Do **not** blindly run Alembic downgrades against production without verifying `0009`/`0011` data-preservation guards.
 
-## 10. What CI Deliberately Does Not Do
-- Does **not** connect to production or staging databases or OpenBao clusters.
+## 10. Test categories and release approval
+
+- **Required release-gate tests:** PostgreSQL 16 role/RLS and migration suites, live OpenBao TLS/AppRole tests, binding provisioning, rotation/outage, export/retention, and rewrap coverage invoked by `postgres-integration`.
+- **Optional integration tests:** legacy Phase 1 live PostgreSQL/Redis tests not included in the security release-gate command.
+- **Unit tests:** SQLite, mock OpenBao, client, resolver, and pure service tests run by `backend`.
+- **Environment-dependent tests:** any test requiring PostgreSQL, Redis, or OpenBao. In the release-gate job these are provisioned explicitly; missing services, credentials, or harness health fail the job.
+
+Required environment variable names used by the gate are generated only on the runner: `GUARDAXIS_TEST_PG16_DSN`, `GUARDAXIS_TEST_PG_MIGRATOR_DSN`, `GUARDAXIS_TEST_PG_APP_DSN`, `GUARDAXIS_TEST_PG_CONTROL_PLANE_DSN`, `GUARDAXIS_TEST_PG_BROKER_DSN`, `GUARDAXIS_TEST_OPENBAO_TOKEN`, `GUARDAXIS_OPENBAO_CA_CERT`, and `REDIS_DSN`.
+
+A release gate is approvable only when the required job is green, its JUnit artifact reports zero skipped tests, all required live suites execute, and the artifact is available for review. Green optional/unit jobs alone do not establish production readiness.
+
+## 11. What CI Deliberately Does Not Do
 - Does **not** run production Alembic migrations automatically.
 - Does **not** run `pull_request_target` or expose production secrets to pull requests or forks.
 - Does **not** deploy fork PR code.
+- Does **not** connect to production or staging infrastructure, claim compliance certification, or declare production readiness solely because CI is green.

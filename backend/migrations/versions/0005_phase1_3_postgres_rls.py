@@ -115,7 +115,8 @@ def upgrade() -> None:
     )
 
     # 5. Assign table ownership to guardaxis_migrator and least-privilege grants to guardaxis_app
-    conn.execute(text("GRANT USAGE ON SCHEMA public TO guardaxis_migrator, guardaxis_app, guardaxis_auth_fn_owner"))
+    conn.execute(text("GRANT USAGE, CREATE ON SCHEMA public TO guardaxis_migrator"))
+    conn.execute(text("GRANT USAGE ON SCHEMA public TO guardaxis_app, guardaxis_auth_fn_owner"))
     for table in _ALL_TABLES:
         conn.execute(text(f"ALTER TABLE public.{table} OWNER TO guardaxis_migrator"))
         conn.execute(text(f"REVOKE ALL ON TABLE public.{table} FROM PUBLIC"))
@@ -246,7 +247,7 @@ def upgrade() -> None:
     )
 
     conn.execute(
-        text("REVOKE CREATE ON SCHEMA public FROM guardaxis_auth_fn_owner")
+        text("REVOKE CREATE ON SCHEMA public FROM guardaxis_auth_fn_owner, guardaxis_migrator")
     )
 
     # 8. Enable and FORCE Row-Level Security on all tenant-scoped tables

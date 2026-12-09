@@ -12,8 +12,10 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 
 from backend.db.database import get_db
+from backend.db.models import TenantOpenBaoBinding
 from backend.middleware.auth import require_human_operator_identity
 from backend.middleware.rbac import RoleContext
 from backend.security.openbao_control_plane_audit import (
@@ -24,10 +26,20 @@ from backend.security.openbao_control_plane_audit import (
     create_tenant_binding,
     initiate_binding_rotation,
     record_binding_verification_failure,
+    record_binding_provisioned,
     register_openbao_cluster,
     transition_tenant_binding,
     update_openbao_cluster_status,
 )
+from backend.services.openbao_provisioning import (
+    JsonSecretFileDelivery,
+    OpenBaoProvisioningClient,
+    OpenBaoProvisioningError,
+    OpenBaoProvisioningUnavailable,
+    ProvisioningConfig,
+    provision_binding as provision_binding_service,
+)
+from config.settings import settings
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +114,14 @@ class TransitionBindingResponse(BaseModel):
     binding_id: str
     previous_status: str
     new_status: str
+    audit_receipt: dict[str, Any]
+
+
+class ProvisionBindingResponse(BaseModel):
+    binding_id: str
+    provisioning_state: str
+    operation_id: str
+    verified_at: str | None
     audit_receipt: dict[str, Any]
 
 
@@ -318,6 +338,80 @@ async def create_binding(
     )
 
 
+@router.post("/bindings/{binding_id}/provision", response_model=ProvisionBindingResponse, status_code=status.HTTP_200_OK)
+async def provision_binding(
+    binding_id: str,
+    identity: RoleContext = Depends(require_platform_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Provision and remotely verify a binding without activating it."""
+    if not identity.session_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session token required for broker authorization",
+        )
+    if not settings.OPENBAO_ENABLED:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="OpenBao provisioning is disabled")
+    secret_file = (settings.OPENBAO_APPROLE_SECRET_FILE or "").strip()
+    try:
+        client = OpenBaoProvisioningClient(
+            ProvisioningConfig(
+                base_url=settings.OPENBAO_BASE_URL,
+                provisioning_token=settings.OPENBAO_PROVISIONING_TOKEN,
+                environment=settings.OPENBAO_ENVIRONMENT,
+                auth_mount=settings.OPENBAO_PROVISIONING_AUTH_MOUNT,
+                transit_mount=settings.OPENBAO_PROVISIONING_TRANSIT_MOUNT,
+                runtime_policy=settings.OPENBAO_RUNTIME_POLICY,
+                entity_policy=settings.OPENBAO_ENTITY_POLICY,
+                ca_cert_path=settings.OPENBAO_CA_CERT_PATH,
+            )
+        )
+        try:
+            evidence = await provision_binding_service(
+                db,
+                binding_id,
+                client=client,
+                delivery=JsonSecretFileDelivery(secret_file),
+            )
+            binding = await db.get(TenantOpenBaoBinding, binding_id)
+            if binding is None:
+                raise OpenBaoProvisioningError("Binding disappeared during provisioning.")
+            receipt = await record_binding_provisioned(
+                db,
+                session_token=identity.session_token,
+                binding=binding,
+                operation_id=evidence.operation_id,
+            )
+            await db.commit()
+        finally:
+            client.close()
+    except OpenBaoProvisioningUnavailable as exc:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    except OpenBaoProvisioningError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    except ControlPlaneAuthorizationError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
+    except ControlPlaneBrokerError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+
+    return ProvisionBindingResponse(
+        binding_id=binding.id,
+        provisioning_state=binding.provisioning_state,
+        operation_id=evidence.operation_id,
+        verified_at=binding.verified_at.isoformat() if binding.verified_at else None,
+        audit_receipt={
+            "event_id": receipt.event_id,
+            "prev_hash": receipt.prev_hash,
+            "content_hash": receipt.content_hash,
+            "chain_seq": receipt.chain_seq,
+        },
+    )
+
+
 @router.post("/bindings/transition", response_model=TransitionBindingResponse)
 async def transition_binding(
     payload: TransitionBindingRequest,
@@ -330,6 +424,19 @@ async def transition_binding(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Session token required for broker authorization",
         )
+    if payload.new_status == "active":
+        binding_state = await db.get(TenantOpenBaoBinding, payload.binding_id)
+        if (
+            binding_state is None
+            or binding_state.tenant_id != payload.expected_tenant_id
+            or binding_state.provisioning_state != "verified"
+            or binding_state.verified_at is None
+            or not binding_state.provisioning_config_digest
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Binding must complete authoritative OpenBao provisioning before activation",
+            )
     try:
         binding, receipt = await transition_tenant_binding(
             db,
@@ -351,7 +458,7 @@ async def transition_binding(
 
     return TransitionBindingResponse(
         binding_id=binding.id,
-        previous_status=receipt.prev_hash,
+        previous_status=receipt.previous_status,
         new_status=binding.status,
         audit_receipt={
             "event_id": receipt.event_id,

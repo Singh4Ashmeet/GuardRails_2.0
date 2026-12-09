@@ -6,6 +6,7 @@ import json
 import os
 import secrets
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
@@ -32,6 +33,7 @@ from backend.services.openbao_client import (
     OpenBaoTransportError,
 )
 from config.settings import Settings, settings
+from backend.tests.pg_fixture import role_dsn
 
 
 def _make_mock_openbao_transport(
@@ -258,6 +260,9 @@ def test_binding_resolver_lifecycle_states_and_openbao_identity(tmp_path: Path) 
                         approle_role_id="role_org_a",
                         transit_key_name="dev--org_a--kek",
                         status="active",
+                        provisioning_state="verified",
+                        provisioning_config_digest="a" * 64,
+                        verified_at=datetime.now(timezone.utc),
                     )
                 )
                 await s.commit()
@@ -311,6 +316,9 @@ def test_binding_resolver_lifecycle_states_and_openbao_identity(tmp_path: Path) 
                         approle_role_id="role_org_a_2",
                         transit_key_name="dev--org_a--kek",
                         status="active",
+                        provisioning_state="verified",
+                        provisioning_config_digest="b" * 64,
+                        verified_at=datetime.now(timezone.utc),
                     )
                 )
                 await s.commit()
@@ -354,8 +362,6 @@ def test_pg16_rls_isolation_and_no_secret_id_persistence(
 
     sync_admin = pg16_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
     db_name = f"guardaxis_l1_{uuid.uuid4().hex[:8]}"
-    role_pw = secrets.token_urlsafe(16)
-
     admin_eng = create_engine(sync_admin, isolation_level="AUTOCOMMIT")
     with admin_eng.connect() as conn:
         conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
@@ -384,15 +390,11 @@ def test_pg16_rls_isolation_and_no_secret_id_persistence(
                         "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION"
                     )
                 )
-            if rname == "guardaxis_app":
-                conn.execute(text(f"ALTER ROLE {rname} WITH PASSWORD :pw"), {"pw": role_pw})
 
     base_part, _, _ = sync_admin.rpartition("/")
     db_dsn = f"{base_part}/{db_name}"
     async_admin_dsn = db_dsn.replace("postgresql://", "postgresql+asyncpg://", 1)
-    s_idx = async_admin_dsn.index("://") + 3
-    a_idx = async_admin_dsn.index("@")
-    app_async_dsn = f"{async_admin_dsn[:s_idx]}guardaxis_app:{role_pw}{async_admin_dsn[a_idx:]}"
+    app_async_dsn = role_dsn("guardaxis_app", db_name)
 
     sec_a = "pg16-secret-a"
     sec_b = "pg16-secret-b"
@@ -427,9 +429,9 @@ def test_pg16_rls_isolation_and_no_secret_id_persistence(
             conn.execute(
                 text(
                     "INSERT INTO tenant_openbao_bindings "
-                    "(id, tenant_id, cluster_id, openbao_entity_id, approle_name, approle_role_id, transit_key_name, status, created_at, updated_at) VALUES "
-                    "('bind_pg_a', 'org_a', 'cl_pg', 'ent_a', 'org_a', 'role_a', 'dev--org_a--kek', 'active', now(), now()), "
-                    "('bind_pg_b', 'org_b', 'cl_pg', 'ent_b', 'org_b', 'role_b', 'dev--org_b--kek', 'active', now(), now())"
+                    "(id, tenant_id, cluster_id, openbao_entity_id, approle_name, approle_role_id, transit_key_name, status, provisioning_state, verified_at, provisioning_config_digest, created_at, updated_at) VALUES "
+                    "('bind_pg_a', 'org_a', 'cl_pg', 'ent_a', 'org_a', 'role_a', 'dev--org_a--kek', 'active', 'verified', now(), repeat('a', 64), now(), now()), "
+                    "('bind_pg_b', 'org_b', 'cl_pg', 'ent_b', 'org_b', 'role_b', 'dev--org_b--kek', 'active', 'verified', now(), repeat('b', 64), now(), now())"
                 )
             )
 

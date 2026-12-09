@@ -71,6 +71,13 @@ class Settings(BaseSettings):
     OPENBAO_ENVIRONMENT: str = ""
     OPENBAO_CA_CERT_PATH: str | None = None
     OPENBAO_APPROLE_SECRET_FILE: str | None = None
+    # Control-plane provisioning identity. This is deliberately separate from
+    # the runtime AppRole Secret ID file and is never persisted by GuardAxis.
+    OPENBAO_PROVISIONING_TOKEN: str = ""
+    OPENBAO_PROVISIONING_AUTH_MOUNT: str = "approle"
+    OPENBAO_PROVISIONING_TRANSIT_MOUNT: str = "transit"
+    OPENBAO_RUNTIME_POLICY: str = "tenant-runtime-minimal"
+    OPENBAO_ENTITY_POLICY: str = "tenant-transit-self"
 
     # Rate Limiting / Cache / Streaming
     RATE_LIMIT_MAX_REQUESTS: int = Field(default=30, gt=0)

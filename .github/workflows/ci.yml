@@ -53,15 +53,15 @@ jobs:
           retention-days: 14
 
   postgres-integration:
-    name: PostgreSQL 16 & Redis Integration
+    name: Security Release Gate (PostgreSQL 16, Redis, OpenBao 2.7.3)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:16-alpine
         env:
           POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: guardaxis_ci_test_pw
+          POSTGRES_PASSWORD: guardaxis_ci_${{ github.run_id }}
           POSTGRES_DB: guardaxis_test
         ports:
           - 5432:5432
@@ -97,24 +97,67 @@ jobs:
           pip install -r requirements.txt
           pip install asyncpg==0.30.0 psycopg2-binary==2.9.10
 
-      - name: Run PostgreSQL 16 & Redis Q2.1.3.4b security suites
+      - name: Generate isolated OpenBao TLS certificates
+        run: python infra/openbao/generate_local_tls.py
+
+      - name: Start isolated OpenBao 2.7.3 harness
+        run: docker compose -f infra/openbao/compose.yaml up -d
+
+      - name: Initialize and provision isolated OpenBao
         env:
-          GUARDAXIS_TEST_PG16_DSN: postgresql://postgres:guardaxis_ci_test_pw@127.0.0.1:5432/guardaxis_test
+          GUARDAXIS_OPENBAO_ENV_FILE: ${{ runner.temp }}/openbao-ci.env
+          GUARDAXIS_OPENBAO_CA_CERT: infra/openbao/tls/ca.crt
+        run: |
+          python infra/openbao/ci_bootstrap.py
+          OPENBAO_TOKEN=$(cut -d= -f2- "$GUARDAXIS_OPENBAO_ENV_FILE")
+          echo "::add-mask::$OPENBAO_TOKEN"
+          cat "$GUARDAXIS_OPENBAO_ENV_FILE" >> "$GITHUB_ENV"
+
+      - name: Provision disposable PostgreSQL role credentials
+        env:
+          GUARDAXIS_ADMIN_DSN: postgresql://postgres:guardaxis_ci_${{ github.run_id }}@127.0.0.1:5432/guardaxis_test
+        run: |
+          python scripts/ci_provision_pg_roles.py \
+            --admin-dsn "$GUARDAXIS_ADMIN_DSN" \
+            --database guardaxis_test \
+            --env-file "${{ runner.temp }}/pg-ci.env"
+          cat "${{ runner.temp }}/pg-ci.env" >> "$GITHUB_ENV"
+
+      - name: Run required PostgreSQL/OpenBao security release suites
+        env:
+          GUARDAXIS_OPENBAO_CA_CERT: infra/openbao/tls/ca.crt
+          REDIS_DSN: redis://127.0.0.1:6379/15
         run: |
           pytest \
+            backend/tests/test_phase_q2_control_plane_audit.py \
+            backend/tests/test_phase_q2_openbao_integration.py \
+            backend/tests/test_phase_q2_openbao_provisioning.py \
             backend/tests/test_phase_q2_role_validation_pg16.py \
             backend/tests/test_phase_q2_e2e_migration_pg16.py \
-            backend/tests/test_phase_q2_control_plane_audit.py \
+            backend/tests/test_phase_q2_openbao_bindings_schema.py \
+            backend/tests/test_phase_q2_binding_resolver.py \
             backend/tests/test_phase_q2_compliance_retention_schema.py \
-            -v -rs --junitxml=pg16-junit.xml
+            backend/tests/test_phase_q2_export_manifest_registration.py \
+            backend/tests/test_phase_q2_tenant_compliance_export.py \
+            -v -ra --junitxml=security-gate-junit.xml
 
-      - name: Upload PG16 integration JUnit report
+      - name: Reject skipped required security tests
+        if: always()
+        run: python scripts/ci_require_no_skips.py security-gate-junit.xml
+
+      - name: Upload sanitized security-gate JUnit report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: pg16-junit-report
-          path: pg16-junit.xml
+          name: security-gate-junit-report
+          path: security-gate-junit.xml
           retention-days: 14
+
+      - name: Tear down disposable security infrastructure
+        if: always()
+        run: |
+          docker compose -f infra/openbao/compose.yaml down -v
+          rm -f "${{ runner.temp }}/openbao-ci.env" "${{ runner.temp }}/pg-ci.env"
 
   migration-validation:
     name: Alembic Migration Graph & Fresh Upgrade
@@ -125,7 +168,7 @@ jobs:
         image: postgres:16-alpine
         env:
           POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: guardaxis_ci_test_pw
+          POSTGRES_PASSWORD: guardaxis_ci_${{ github.run_id }}
           POSTGRES_DB: guardaxis_mig_check
         ports:
           - 5432:5432
@@ -159,14 +202,14 @@ jobs:
           out = subprocess.check_output(["alembic", "heads"], text=True).strip().splitlines()
           print("Alembic heads:", out)
           assert len(out) == 1, f"Expected single Alembic head, got {out}"
-          assert out[0].startswith("0015_q2_binding_lock_helper"), f"Unexpected head: {out[0]}"
+          assert out[0].startswith("0016_q2_binding_provisioning"), f"Unexpected head: {out[0]}"
           EOF
 
       - name: Provision protected roles and upgrade fresh PG16 DB to head
         env:
-          MIGRATION_DATABASE_URL: postgresql+asyncpg://postgres:guardaxis_ci_test_pw@127.0.0.1:5432/guardaxis_mig_check
-          DATABASE_URL: postgresql+asyncpg://postgres:guardaxis_ci_test_pw@127.0.0.1:5432/guardaxis_mig_check
-          ALEMBIC_SYNC_DSN: postgresql://postgres:guardaxis_ci_test_pw@127.0.0.1:5432/guardaxis_mig_check
+          MIGRATION_DATABASE_URL: postgresql+asyncpg://postgres:guardaxis_ci_${{ github.run_id }}@127.0.0.1:5432/guardaxis_mig_check
+          DATABASE_URL: postgresql+asyncpg://postgres:guardaxis_ci_${{ github.run_id }}@127.0.0.1:5432/guardaxis_mig_check
+          ALEMBIC_SYNC_DSN: postgresql://postgres:guardaxis_ci_${{ github.run_id }}@127.0.0.1:5432/guardaxis_mig_check
         run: |
           python - <<'EOF'
           import os
@@ -190,6 +233,8 @@ jobs:
           eng.dispose()
           EOF
           alembic -x sqlalchemy.url="$ALEMBIC_SYNC_DSN" upgrade head
+          alembic -x sqlalchemy.url="$ALEMBIC_SYNC_DSN" upgrade head
+          alembic -x sqlalchemy.url="$ALEMBIC_SYNC_DSN" downgrade 0015_q2_binding_lock_helper
           alembic -x sqlalchemy.url="$ALEMBIC_SYNC_DSN" upgrade head
           alembic -x sqlalchemy.url="$ALEMBIC_SYNC_DSN" current
 

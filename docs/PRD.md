@@ -265,3 +265,11 @@ Every critical feature in GuardAxis requires:
 7. Updated documentation.
 8. Independent security review.
 9. Verified acceptance criteria.
+
+## 16. OpenBao integration release boundary
+
+Implemented: tenant binding provisioning and server-side verification are required before activation; runtime resolution remains tenant-scoped; Secret IDs are delivered out of band; and v3 envelopes retain binding and Transit-key identity for historical decryption.
+
+Tested locally: focused lifecycle, resolver, provisioning, migration, and frontend checks. Tested in CI: disposable PostgreSQL 16 migration/security jobs and the backend suite as configured by `.github/workflows/ci.yml`.
+
+Requires live OpenBao: actual TLS provisioning, AppRole authentication, outage recovery, rotation cutover, and historical decrypt against the pinned harness. These are release gates and are not claimed as passed when the harness is absent.

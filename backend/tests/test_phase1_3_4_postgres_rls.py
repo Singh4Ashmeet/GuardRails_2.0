@@ -36,17 +36,19 @@ def _require_pg_dsns() -> tuple[str, str]:
 
 def test_postgres_rls_role_separation_and_adversarial_isolation(monkeypatch):
     mig_dsn, app_dsn = _require_pg_dsns()
+    admin_dsn = os.environ.get("GUARDAXIS_TEST_PG_ADMIN_DSN", "").strip() or mig_dsn
     sync_mig_dsn = mig_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
+    sync_admin_dsn = admin_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
     sync_app_dsn = app_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
 
     monkeypatch.setattr(settings, "MIGRATION_DATABASE_URL", mig_dsn)
     monkeypatch.setattr(settings, "DATABASE_URL", app_dsn)
 
     cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
-    cfg.set_main_option("sqlalchemy.url", sync_mig_dsn)
+    cfg.set_main_option("sqlalchemy.url", sync_admin_dsn)
     command.upgrade(cfg, "0005_phase1_3_postgres_rls")
 
-    mig_engine = create_engine(sync_mig_dsn)
+    mig_engine = create_engine(sync_admin_dsn)
     app_engine = create_engine(sync_app_dsn)
 
     try:

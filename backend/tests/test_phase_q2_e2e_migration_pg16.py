@@ -22,6 +22,7 @@ from backend.db.audit_events import (
 from backend.db.models import AuditEvent
 from backend.security.auth import hash_api_key
 from config.settings import settings
+from backend.tests.pg_fixture import restore_authoritative_role_passwords, role_dsn
 
 
 def _pg16_admin_dsn() -> str:
@@ -72,6 +73,7 @@ def _make_disposable_db(admin_dsn: str, db_name: str) -> str:
                             "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION"
                         )
                     )
+            restore_authoritative_role_passwords(conn)
     finally:
         admin_engine.dispose()
 
@@ -96,10 +98,7 @@ def _drop_disposable_db(admin_dsn: str, db_name: str) -> None:
 
 
 def _role_dsn(db_dsn: str, role_name: str) -> str:
-    # Build role-specific DSN for host 127.0.0.1:5433 trust/passwordless or same host
-    scheme_sep = db_dsn.index("://") + 3
-    at_idx = db_dsn.index("@")
-    return f"{db_dsn[:scheme_sep]}{role_name}{db_dsn[at_idx:]}"
+    return role_dsn(role_name, db_dsn.rsplit("/", 1)[-1], async_driver=False)
 
 
 def test_e2e_fresh_pg16_migration_and_security_regression(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -122,7 +121,7 @@ def test_e2e_fresh_pg16_migration_and_security_regression(monkeypatch: pytest.Mo
         engine = create_engine(db_dsn)
         try:
             with engine.connect() as conn:
-                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0015_q2_binding_lock_helper"
+                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0016_q2_binding_provisioning"
 
                 # Verify function signature, owner, prosecdef, search_path
                 fn = conn.execute(
@@ -323,7 +322,7 @@ def test_e2e_historical_upgrade_and_empty_downgrade_roundtrip(
 
             command.upgrade(cfg, "head")
             with engine.connect() as conn:
-                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0015_q2_binding_lock_helper"
+                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0016_q2_binding_provisioning"
                 if start_rev in {"0008_phase_q2_cp_audit", "0009_phase_q2_cp_authz"}:
                     row = conn.execute(text("SELECT audit_scope, chain_version, content_hash FROM audit_events WHERE id = 'ev_leg'")).one()
                     assert tuple(row) == ("tenant", 1, v1_hash)
@@ -332,7 +331,7 @@ def test_e2e_historical_upgrade_and_empty_downgrade_roundtrip(
             command.downgrade(cfg, "0008_phase_q2_cp_audit")
             command.upgrade(cfg, "head")
             with engine.connect() as conn:
-                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0015_q2_binding_lock_helper"
+                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0016_q2_binding_provisioning"
         finally:
             engine.dispose()
     finally:
@@ -377,7 +376,7 @@ def test_e2e_reconcile_from_stamped_0011_or_0012_and_nonempty_0011_downgrade(
             command.upgrade(cfg, "head")
             command.upgrade(cfg, "head")
             with engine.connect() as conn:
-                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0015_q2_binding_lock_helper"
+                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0016_q2_binding_provisioning"
                 row = conn.execute(
                     text("SELECT nonce_hash, used_at IS NOT NULL FROM control_plane_authorizations WHERE id = 'auth_r1'")
                 ).one()
@@ -605,20 +604,7 @@ def test_e2e_broker_rls_and_effective_privileges_pg16(
     db_name = f"guardaxis_rls_{uuid.uuid4().hex[:8]}"
     db_dsn = _make_disposable_db(admin_dsn, db_name)
     async_dsn = db_dsn.replace("postgresql://", "postgresql+asyncpg://", 1)
-    role_pw = secrets.token_urlsafe(16)
-
-    def _with_role_pw(role: str) -> str:
-        s = db_dsn.index("://") + 3
-        a = db_dsn.index("@")
-        return f"{db_dsn[:s]}{role}:{role_pw}{db_dsn[a:]}"
-
     try:
-        admin_eng = create_engine(admin_dsn, isolation_level="AUTOCOMMIT")
-        with admin_eng.connect() as conn:
-            for r in ("guardaxis_auth_broker", "guardaxis_app", "guardaxis_control_plane"):
-                conn.execute(text(f"ALTER ROLE {r} WITH PASSWORD :pw"), {"pw": role_pw})
-        admin_eng.dispose()
-
         monkeypatch.setattr(settings, "MIGRATION_DATABASE_URL", async_dsn)
         monkeypatch.setattr(settings, "DATABASE_URL", async_dsn)
         cfg = Config("alembic.ini")
@@ -672,9 +658,9 @@ def test_e2e_broker_rls_and_effective_privileges_pg16(
             assert memberships == []
         mig_eng.dispose()
 
-        broker_eng = create_engine(_with_role_pw("guardaxis_auth_broker"))
-        app_eng = create_engine(_with_role_pw("guardaxis_app"))
-        cp_eng = create_engine(_with_role_pw("guardaxis_control_plane"))
+        broker_eng = create_engine(_role_dsn(db_dsn, "guardaxis_auth_broker"))
+        app_eng = create_engine(_role_dsn(db_dsn, "guardaxis_app"))
+        cp_eng = create_engine(_role_dsn(db_dsn, "guardaxis_control_plane"))
 
         try:
             # 1. Broker permitted global identity/org validation reads (minimal columns only)

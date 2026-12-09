@@ -772,26 +772,75 @@ def downgrade() -> None:
     op.drop_constraint("uq_control_plane_authorizations_nonce_hash", "control_plane_authorizations", type_="unique")
     op.drop_column("control_plane_authorizations", "nonce_hash")
 
-    # Drop the broker role only if no external/unrelated dependencies remain
+    # Remove every grant/policy dependency created for the broker before
+    # dropping the role.  DROP OWNED revokes privileges without cascading into
+    # objects owned by other roles; it also makes repeated downgrade attempts
+    # deterministic on PostgreSQL 16.
     if conn.dialect.name == "postgresql":
+        # Policy role references are not removed by DROP OWNED.  Remove every
+        # policy that still names the broker role (including policies added by
+        # a forward-compatible reconciliation) before dropping the role.
         conn.execute(
             text(
                 """
                 DO $$
-                DECLARE
-                    v_role_oid oid;
-                    v_dep_count integer;
+                DECLARE r record;
                 BEGIN
-                    SELECT oid INTO v_role_oid FROM pg_catalog.pg_roles WHERE rolname = 'guardaxis_auth_broker';
-                    IF v_role_oid IS NOT NULL THEN
-                        REVOKE ALL ON TABLE public.control_plane_authorizations FROM guardaxis_auth_broker;
-                        REVOKE ALL ON SCHEMA public FROM guardaxis_auth_broker;
-                        SELECT COUNT(*) INTO v_dep_count
-                        FROM pg_catalog.pg_shdepend
-                        WHERE refobjid = v_role_oid;
-                        IF v_dep_count > 0 THEN
-                            RAISE EXCEPTION 'Cannot drop role guardaxis_auth_broker cleanly: % remaining object/privilege dependency(ies).', v_dep_count;
-                        END IF;
+                    FOR r IN
+                        SELECT n.nspname AS schema_name, c.relname AS table_name,
+                               p.polname AS policy_name
+                        FROM pg_policy p
+                        JOIN pg_class c ON c.oid = p.polrelid
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE ('guardaxis_auth_broker'::regrole)::oid = ANY (p.polroles)
+                    LOOP
+                        EXECUTE format('DROP POLICY IF EXISTS %I ON %I.%I',
+                                       r.policy_name, r.schema_name, r.table_name);
+                    END LOOP;
+                END
+                $$;
+                """
+            )
+        )
+        conn.execute(text("REVOKE ALL PRIVILEGES ON ALL FUNCTIONS IN SCHEMA public FROM guardaxis_auth_broker"))
+        conn.execute(text("REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM guardaxis_auth_broker"))
+        conn.execute(text("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM guardaxis_auth_broker"))
+        conn.execute(text("DROP POLICY IF EXISTS control_plane_authz_broker_write ON public.control_plane_authorizations"))
+        conn.execute(text("DROP POLICY IF EXISTS control_plane_authz_broker_select ON public.control_plane_authorizations"))
+        # Defense in depth for databases that were reconciled from an older
+        # 0011/0012 shape: remove any residual broker policy role references.
+        conn.execute(
+            text(
+                """
+                DO $$
+                DECLARE r record;
+                BEGIN
+                    FOR r IN
+                        SELECT n.nspname AS schema_name, c.relname AS table_name,
+                               p.polname AS policy_name
+                        FROM pg_policy p
+                        JOIN pg_class c ON c.oid = p.polrelid
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE ('guardaxis_auth_broker'::regrole)::oid = ANY (p.polroles)
+                    LOOP
+                        EXECUTE format('ALTER POLICY %I ON %I.%I TO PUBLIC',
+                                       r.policy_name, r.schema_name, r.table_name);
+                        EXECUTE format('DROP POLICY IF EXISTS %I ON %I.%I',
+                                       r.policy_name, r.schema_name, r.table_name);
+                    END LOOP;
+                END
+                $$;
+                """
+            )
+        )
+        conn.execute(
+            text(
+                """
+                DO $$
+                BEGIN
+                    IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'guardaxis_auth_broker') THEN
+                        REASSIGN OWNED BY guardaxis_auth_broker TO guardaxis_migrator;
+                        DROP OWNED BY guardaxis_auth_broker;
                         DROP ROLE guardaxis_auth_broker;
                     END IF;
                 END

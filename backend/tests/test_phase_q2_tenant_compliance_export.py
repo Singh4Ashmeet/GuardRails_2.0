@@ -56,6 +56,7 @@ from backend.services.tenant_envelope import (
     V3_ENVELOPE_VERSION,
 )
 from config.settings import settings
+from backend.tests.pg_fixture import role_dsn
 
 
 def _write_secret_file(path: Path, content: str) -> Path:
@@ -353,6 +354,9 @@ def test_v3_and_legacy_v1_v2_version_routing(
                     approle_role_id="role_a",
                     transit_key_name="dev--org_a--kek",
                     status="active",
+                    provisioning_state="verified",
+                    verified_at=datetime.now(timezone.utc),
+                    provisioning_config_digest="f" * 64,
                 )
             )
             s.add(Conversation(conv_id="conv_1", tenant_id="org_a", application_id="app_a", user_id="user_a"))
@@ -458,6 +462,9 @@ def test_v3_compliance_exporter_openbao_failures_and_http_503(
                     approle_role_id="role_a",
                     transit_key_name="dev--org_a--kek",
                     status="active",
+                    provisioning_state="verified",
+                    verified_at=datetime.now(timezone.utc),
+                    provisioning_config_digest="f" * 64,
                 )
             )
             s.add(Conversation(conv_id="conv_fail", tenant_id="org_a", application_id="app_a", user_id="user_a"))
@@ -574,8 +581,6 @@ def test_pg16_v3_compliance_export_rls_isolation(
 
     sync_admin = pg16_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
     db_name = f"guardaxis_l2_{uuid.uuid4().hex[:8]}"
-    role_pw = secrets.token_urlsafe(16)
-
     admin_eng = create_engine(sync_admin, isolation_level="AUTOCOMMIT")
     with admin_eng.connect() as conn:
         conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
@@ -604,15 +609,11 @@ def test_pg16_v3_compliance_export_rls_isolation(
                         "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION"
                     )
                 )
-            if rname == "guardaxis_app":
-                conn.execute(text(f"ALTER ROLE {rname} WITH PASSWORD :pw"), {"pw": role_pw})
 
     base_part, _, _ = sync_admin.rpartition("/")
     db_dsn = f"{base_part}/{db_name}"
     async_admin_dsn = db_dsn.replace("postgresql://", "postgresql+asyncpg://", 1)
-    s_idx = async_admin_dsn.index("://") + 3
-    a_idx = async_admin_dsn.index("@")
-    app_async_dsn = f"{async_admin_dsn[:s_idx]}guardaxis_app:{role_pw}{async_admin_dsn[a_idx:]}"
+    app_async_dsn = role_dsn("guardaxis_app", db_name)
 
     sec_file = _write_secret_file(
         tmp_path / "pg16_l2.json",
@@ -665,9 +666,9 @@ def test_pg16_v3_compliance_export_rls_isolation(
             conn.execute(
                 text(
                     "INSERT INTO tenant_openbao_bindings "
-                    "(id, tenant_id, cluster_id, openbao_entity_id, approle_name, approle_role_id, transit_key_name, status, created_at, updated_at) VALUES "
-                    "('bind_a', 'org_a', 'cl_1', 'ent_a', 'org_a', 'role_a', 'dev--org_a--kek', 'active', now(), now()), "
-                    "('bind_b', 'org_b', 'cl_1', 'ent_b', 'org_b', 'role_b', 'dev--org_b--kek', 'active', now(), now())"
+                    "(id, tenant_id, cluster_id, openbao_entity_id, approle_name, approle_role_id, transit_key_name, status, provisioning_state, verified_at, provisioning_config_digest, created_at, updated_at) VALUES "
+                    "('bind_a', 'org_a', 'cl_1', 'ent_a', 'org_a', 'role_a', 'dev--org_a--kek', 'active', 'verified', now(), repeat('a', 64), now(), now()), "
+                    "('bind_b', 'org_b', 'cl_1', 'ent_b', 'org_b', 'role_b', 'dev--org_b--kek', 'active', 'verified', now(), repeat('b', 64), now(), now())"
                 )
             )
         seed_eng.dispose()
@@ -724,8 +725,8 @@ def test_pg16_v3_compliance_export_rls_isolation(
                 conn.execute(
                     text(
                         "INSERT INTO tenant_openbao_bindings "
-                        "(id, tenant_id, cluster_id, openbao_entity_id, approle_name, approle_role_id, transit_key_name, status, migrated_from_binding_id, created_at, updated_at) "
-                        "VALUES ('bind_a_2', 'org_a', 'cl_1', 'ent_a_2', 'org_a_2', 'role_a_2', 'dev--org_a--kek', 'active', 'bind_a', now(), now())"
+                        "(id, tenant_id, cluster_id, openbao_entity_id, approle_name, approle_role_id, transit_key_name, status, migrated_from_binding_id, provisioning_state, verified_at, provisioning_config_digest, created_at, updated_at) "
+                        "VALUES ('bind_a_2', 'org_a', 'cl_1', 'ent_a_2', 'org_a_2', 'role_a_2', 'dev--org_a--kek', 'active', 'bind_a', 'verified', now(), repeat('a', 64), now(), now())"
                     )
                 )
             rot_eng.dispose()
@@ -849,6 +850,9 @@ def test_historical_binding_decrypt_only_and_adversarial(
                     approle_role_id="role_a1",
                     transit_key_name="dev--org_a--kek",
                     status="active",
+                    provisioning_state="verified",
+                    verified_at=datetime.now(timezone.utc),
+                    provisioning_config_digest="f" * 64,
                 )
             )
             s.add(
@@ -861,6 +865,9 @@ def test_historical_binding_decrypt_only_and_adversarial(
                     approle_role_id="role_b1",
                     transit_key_name="dev--org_b--kek",
                     status="active",
+                    provisioning_state="verified",
+                    verified_at=datetime.now(timezone.utc),
+                    provisioning_config_digest="f" * 64,
                 )
             )
             s.add(Conversation(conv_id="conv_hist", tenant_id="org_a", application_id="app_a", user_id="user_a"))
@@ -894,6 +901,9 @@ def test_historical_binding_decrypt_only_and_adversarial(
                     transit_key_name="dev--org_a--kek",
                     status="active",
                     migrated_from_binding_id="bind_a1",
+                    provisioning_state="verified",
+                    verified_at=datetime.now(timezone.utc),
+                    provisioning_config_digest="f" * 64,
                 )
             )
             await s.commit()
@@ -951,6 +961,9 @@ def test_historical_binding_decrypt_only_and_adversarial(
                     transit_key_name="dev--org_a--kek",
                     status="active",
                     migrated_from_binding_id="bind_a1",
+                    provisioning_state="verified",
+                    verified_at=datetime.now(timezone.utc),
+                    provisioning_config_digest="f" * 64,
                 )
             )
             await s.commit()

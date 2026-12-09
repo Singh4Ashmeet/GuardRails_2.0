@@ -950,3 +950,11 @@ See [docs/adr/README.md](adr/README.md) for the active ADR index:
 - **OWASP API Security Top 10 (2023)** & **OWASP Top 10 for LLM Applications**.
 - **RFC 8785** (JSON Canonicalization Scheme — candidate for canonical hashing).
 - [docs/PRD.md](PRD.md), [README.md](../README.md), [LICENSE](../LICENSE).
+
+## 56. Q2.1.3.8 release verification boundary
+
+Migration head: `0016_q2_binding_provisioning`. The migration adds non-secret provisioning evidence and marks pre-existing active bindings as `legacy_unverified`; runtime resolution requires verified evidence.
+
+The release audit separates implemented, tested locally, tested in CI, and requires live OpenBao. A skipped live test is not a pass. PostgreSQL 16 RLS, ownership, authorization-broker, retention, export-manifest, binding-lock, and rewrap checks require the disposable PostgreSQL CI job or an equivalent isolated environment. OpenBao provisioning, runtime AppRole, rotation, outage recovery, and historical decrypt require the TLS OpenBao 2.7.3 harness.
+
+No production-readiness or compliance-certification claim is made until those live gates and an independent security review are complete.

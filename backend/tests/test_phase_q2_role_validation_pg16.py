@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 from sqlalchemy import create_engine, text
 
+from backend.tests.pg_fixture import restore_authoritative_role_passwords
+
 _MIGRATION_PATH = (
     Path(__file__).resolve().parents[1]
     / "migrations"
@@ -58,6 +60,7 @@ def pg16_conn():
     engine = create_engine(_pg16_dsn())
     with engine.begin() as conn:
         _ensure_clean_protected_roles(conn)
+        restore_authoritative_role_passwords(conn)
     try:
         with engine.connect() as conn:
             conn = conn.execution_options(isolation_level="AUTOCOMMIT")
@@ -65,6 +68,7 @@ def pg16_conn():
     finally:
         with engine.begin() as conn:
             _ensure_clean_protected_roles(conn)
+            restore_authoritative_role_passwords(conn)
             for test_role in (
                 "q2_test_unauth_role",
                 "q2_test_priv_target",
@@ -124,6 +128,8 @@ def test_wrong_login_state_rejected(pg16_conn, role_name: str, must_login: bool)
 
 def test_missing_role_rejected(pg16_conn) -> None:
     try:
+        pg16_conn.execute(text("REASSIGN OWNED BY guardaxis_auth_broker TO postgres"))
+        pg16_conn.execute(text("DROP OWNED BY guardaxis_auth_broker"))
         pg16_conn.execute(text("DROP ROLE guardaxis_auth_broker"))
         with pytest.raises(RuntimeError, match="guardaxis_auth_broker.*does not exist"):
             validate_all_protected_roles(pg16_conn)

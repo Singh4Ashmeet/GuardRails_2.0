@@ -22,7 +22,15 @@ target_metadata = Base.metadata
 
 def _sync_database_url() -> str:
     """Convert async driver URLs to synchronous driver URLs for Alembic."""
-    url = settings.MIGRATION_DATABASE_URL.strip() or settings.DATABASE_URL
+    # Explicit Alembic CLI/programmatic overrides must win over application
+    # settings.  This is required for disposable live-test databases and for
+    # downgrade/upgrade round trips executed in one process.
+    x_args = context.get_x_argument(as_dictionary=True)
+    url = x_args.get("sqlalchemy.url", "").strip()
+    if not url:
+        url = config.get_main_option("sqlalchemy.url", "").strip()
+    if not url:
+        url = settings.MIGRATION_DATABASE_URL.strip() or settings.DATABASE_URL
     if url.startswith("sqlite+aiosqlite://"):
         return url.replace("sqlite+aiosqlite://", "sqlite://", 1)
     if url.startswith("postgresql+asyncpg://"):

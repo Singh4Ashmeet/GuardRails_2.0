@@ -57,3 +57,9 @@ The app can create/update the MVP schema on startup. For stricter pilot deployme
 ```bash
 alembic upgrade head
 ```
+
+The current migration head is `0016_q2_binding_provisioning`. Release validation must run a fresh PostgreSQL 16 upgrade, a second idempotent upgrade, a downgrade to `0015_q2_binding_lock_helper`, and a re-upgrade to `0016`. Existing active bindings are marked legacy-unverified by this migration and require authoritative OpenBao verification before runtime resolution.
+
+For OpenBao-enabled deployments, configure the HTTPS endpoint, CA certificate, runtime Secret ID delivery file, and a separate `OPENBAO_PROVISIONING_TOKEN`. The provisioning token is control-plane-only and must never be used as a runtime AppRole credential or stored in PostgreSQL.
+
+Release status: the workflow provisions disposable PostgreSQL 16 databases; live OpenBao provisioning requires the dedicated harness and is reported separately from unit and mocked transport tests.

@@ -127,11 +127,17 @@ py -3.11 -m alembic heads
 ## Documentation
 
 - **Product Vision & PRD:** [docs/PRD.md](docs/PRD.md)
-- **Technical Requirements Document (TRD):** Forthcoming
+- **Technical Requirements Document (TRD):** [docs/TRD.md](docs/TRD.md)
 - **Deployment Guide:** [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 - **Operations Runbook:** [docs/OPERATIONS.md](docs/OPERATIONS.md)
 - **Troubleshooting Guide:** [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
 - **Demo Script:** [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md)
+
+## OpenBao integration release status
+
+Implemented: authoritative binding provisioning, remote Entity/AppRole/alias/policy/Transit verification, non-secret provisioning evidence, verified-before-activation guards, tenant-scoped runtime resolution, and v3 tenant-aware envelope support.
+
+Tested locally: focused lifecycle, resolver, schema, client, provisioning, migration, and frontend checks. Requires live infrastructure: PostgreSQL 16 role/RLS execution and a running TLS OpenBao 2.7.3 harness for real provisioning, runtime AppRole, rotation, outage, and historical decrypt tests. Skipped tests are not counted as passed. Production readiness and compliance certification remain unclaimed pending those runs and independent review.
 
 ---
 

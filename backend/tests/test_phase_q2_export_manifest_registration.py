@@ -51,6 +51,7 @@ from backend.services.openbao_client import (
 )
 from backend.services.tenant_envelope import V3_ENVELOPE_VERSION
 from config.settings import settings
+from backend.tests.pg_fixture import role_dsn
 
 
 def _write_secret_file(path: Path, content: str) -> Path:
@@ -145,6 +146,9 @@ async def _seed_sqlite(session: AsyncSession) -> None:
             approle_role_id="role_a1",
             transit_key_name="dev--org_a--kek",
             status="active",
+            provisioning_state="verified",
+            verified_at=datetime.now(timezone.utc),
+            provisioning_config_digest="f" * 64,
         )
     )
     session.add(
@@ -157,6 +161,9 @@ async def _seed_sqlite(session: AsyncSession) -> None:
             approle_role_id="role_b1",
             transit_key_name="dev--org_b--kek",
             status="active",
+            provisioning_state="verified",
+            verified_at=datetime.now(timezone.utc),
+            provisioning_config_digest="f" * 64,
         )
     )
     await session.flush()
@@ -542,6 +549,7 @@ def test_loop28_digest_canonicalization_and_upsert_hold_preservation(
 
 
 def _replace_dsn_db(dsn: str, db_name: str) -> str:
+    dsn = dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
     parsed = urlparse(dsn)
     return urlunparse(parsed._replace(path=f"/{db_name}"))
 
@@ -561,11 +569,8 @@ def test_pg16_loop28_manifest_rls_and_concurrent_cleanup_lock(
 
     db_dsn = _replace_dsn_db(pg16_dsn, temp_db)
     async_dsn = db_dsn.replace("postgresql://", "postgresql+asyncpg://", 1)
-    role_pw = f"pw_{secrets.token_hex(8)}"
-    s_idx = async_dsn.index("://") + 3
-    a_idx = async_dsn.index("@")
-    app_async_dsn = f"{async_dsn[:s_idx]}guardaxis_app:{role_pw}{async_dsn[a_idx:]}"
-    cp_async_dsn = f"{async_dsn[:s_idx]}guardaxis_control_plane:{role_pw}{async_dsn[a_idx:]}"
+    app_async_dsn = role_dsn("guardaxis_app", temp_db)
+    cp_async_dsn = role_dsn("guardaxis_control_plane", temp_db)
 
     sec_file = _write_secret_file(
         tmp_path / "pg_sec.json",
@@ -588,8 +593,6 @@ def test_pg16_loop28_manifest_rls_and_concurrent_cleanup_lock(
 
         seed_eng = create_engine(db_dsn)
         with seed_eng.begin() as conn:
-            conn.execute(text(f"ALTER ROLE guardaxis_app WITH PASSWORD '{role_pw}'"))
-            conn.execute(text(f"ALTER ROLE guardaxis_control_plane WITH PASSWORD '{role_pw}'"))
             conn.execute(
                 text(
                     "INSERT INTO organizations (id, slug, name, status) VALUES "
@@ -620,9 +623,9 @@ def test_pg16_loop28_manifest_rls_and_concurrent_cleanup_lock(
             conn.execute(
                 text(
                     "INSERT INTO tenant_openbao_bindings "
-                    "(id, tenant_id, cluster_id, openbao_entity_id, approle_name, approle_role_id, transit_key_name, status, created_at, updated_at) "
-                    "VALUES ('bind_a1', 'org_a', 'cl_1', 'ent_a', 'org_a_1', 'role_a1', 'dev--org_a--kek', 'active', now(), now()), "
-                    "('bind_b1', 'org_b', 'cl_1', 'ent_b', 'org_b_1', 'role_b1', 'dev--org_b--kek', 'active', now(), now())"
+                    "(id, tenant_id, cluster_id, openbao_entity_id, approle_name, approle_role_id, transit_key_name, status, provisioning_state, verified_at, provisioning_config_digest, created_at, updated_at) "
+                    "VALUES ('bind_a1', 'org_a', 'cl_1', 'ent_a', 'org_a_1', 'role_a1', 'dev--org_a--kek', 'active', 'verified', now(), repeat('a', 64), now(), now()), "
+                    "('bind_b1', 'org_b', 'cl_1', 'ent_b', 'org_b_1', 'role_b1', 'dev--org_b--kek', 'active', 'verified', now(), repeat('b', 64), now(), now())"
                 )
             )
         seed_eng.dispose()

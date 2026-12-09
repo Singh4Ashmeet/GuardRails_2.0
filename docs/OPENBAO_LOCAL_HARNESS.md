@@ -2,6 +2,12 @@
 
 > **Scope:** Local development only (`127.0.0.1:8200`, single-node Raft, Shamir seal/unseal). Single-node Raft provides local persistence across container restarts; it does **not** provide High Availability or production security.
 
+## Release-audit status
+
+The harness image is pinned to OpenBao `2.7.3`. It is suitable for live API contract tests when initialized, unsealed, and configured with tenant fixtures. It is not a production or HA deployment. CI currently verifies PostgreSQL and mocked provisioning paths; live OpenBao tests require an explicitly provisioned harness and are reported as skipped when it is unavailable.
+
+The provisioning identity must be a dedicated least-privilege token. Do not use the bootstrap root token in GuardAxis runtime configuration. The root token is only for one-time local fixture setup and must remain outside the repository.
+
 ## 1. Generate Local TLS Certificates
 
 ```powershell

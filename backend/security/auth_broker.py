@@ -278,6 +278,13 @@ async def create_authorization(
     Derives the actor identity from the validated session only.
     """
     try:
+        # Reject unsupported operations before touching Redis or PostgreSQL.
+        # This keeps malformed requests deterministic (422) even when a
+        # backing service is unavailable and prevents needless side effects.
+        if request.operation_type not in ALLOWED_OPERATION_TYPES:
+            raise BrokerValidationError(
+                f"Unsupported operation type: {request.operation_type!r}"
+            )
         analyst_id, session_tenant_id = await _validate_session_and_derive_actor(
             db,
             session_token=request.session_token,

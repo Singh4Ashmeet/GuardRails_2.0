@@ -86,6 +86,9 @@ def _seed_sqlite_fixtures(session, *, tenant_id: str = "org_a", suffix: str = "a
         approle_role_id=f"rid_{suffix}_1",
         transit_key_name=f"local-dev--{tenant_id}--kek",
         status="active",
+        provisioning_state="verified",
+        verified_at=now,
+        provisioning_config_digest="f" * 64,
         created_at=now,
         updated_at=now,
     )
@@ -547,6 +550,7 @@ def test_binding_level_legacy_hold_and_explicit_reference_semantics():
 
 
 def _replace_dsn_db(dsn: str, db_name: str) -> str:
+    dsn = dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
     parsed = urlparse(dsn)
     return urlunparse(parsed._replace(path=f"/{db_name}"))
 
@@ -616,7 +620,7 @@ def test_pg16_retention_migration_rls_immutability_and_legacy_hold(
             ver_num = conn.execute(text("SELECT version_num FROM public.alembic_version")).scalar_one()
             assert ver_num == "0014_q2_retention"
 
-        # Upgrade to head (0015_q2_binding_lock_helper)
+        # Upgrade to head (0016_q2_binding_provisioning)
         command.upgrade(cfg, "head")
 
         # 10. Binding-level legacy hold backfill protects existing bindings without fabricated key versions

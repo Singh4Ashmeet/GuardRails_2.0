@@ -37,3 +37,11 @@ DELETE /api/admin/conversations/{conv_id}
 
 Set `SIEM_ENABLED=true`, `SIEM_SPLUNK_HEC_URL`, and `SIEM_SPLUNK_HEC_TOKEN` to forward events. If delivery fails, events are buffered through Redis or the in-memory fallback queue.
 
+## OpenBao binding operations
+
+Binding metadata is not proof of a remote OpenBao configuration. Use the control-plane provisioning endpoint to verify the cluster identity, AppRole mount accessor, Entity and alias, Role ID, policies, Transit mount/key, and runtime token identity before activation. Generic lifecycle transitions cannot activate an unverified binding.
+
+Provisioning credentials and runtime AppRole credentials are separate. Secret IDs are delivered out of band and are never stored in PostgreSQL, audit details, API responses, or logs. A failed delivery revokes the issued Secret ID where the OpenBao API permits it; deterministic remote resources remain retryable and the binding stays non-active until verification completes.
+
+Release status: local mocked provisioning tests pass. Live OpenBao outage, rotation, historical decrypt, and recovery tests require the TLS harness and must be recorded as live results rather than inferred from skipped tests.
+
