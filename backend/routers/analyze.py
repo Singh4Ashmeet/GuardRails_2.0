@@ -9,7 +9,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -39,10 +39,11 @@ from backend.pipeline.rules_engine import PolicyEngine
 from backend.pipeline.signal_extractor import SignalExtractor
 from backend.security.auth import RoleContext, require_api_key
 from backend.security.rate_limiter import rate_limiter
+from backend.services.redis_manager import redis_manager
 from backend.services.assignment_queue import assignment_queue
 from backend.services.circuit_breaker import llm_circuit_breaker
 from backend.services.metric_collector import metric_collector
-from backend.services.siem_forwarder import SIEMEvent, siem_forwarder
+from backend.services.siem_forwarder import QueueSaturatedError, SIEMEvent, siem_forwarder
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -323,12 +324,22 @@ async def analyze_message(
     application_id = identity.application_id
 
     try:
-        decision = rate_limiter.check(
-            user_id=f"{tenant_id}:{request.user_id}" if tenant_id else request.user_id,
-            conv_id=f"{tenant_id}:{request.conv_id}" if tenant_id else request.conv_id,
-            limit=settings.RATE_LIMIT_MAX_REQUESTS,
-            window_seconds=settings.RATE_LIMIT_WINDOW_SECONDS,
-        )
+        if settings.is_local_env:
+            decision = rate_limiter.check(
+                user_id=f"{tenant_id}:{request.user_id}" if tenant_id else request.user_id,
+                conv_id=f"{tenant_id}:{request.conv_id}" if tenant_id else request.conv_id,
+                limit=settings.RATE_LIMIT_MAX_REQUESTS,
+                window_seconds=settings.RATE_LIMIT_WINDOW_SECONDS,
+            )
+        else:
+            decision = await redis_manager.rate_limit_decision(
+                identifier=f"tenant:{tenant_id}:application:{application_id}",
+                action="analyze",
+                max_per_minute=settings.RATE_LIMIT_MAX_REQUESTS,
+                window_seconds=settings.RATE_LIMIT_WINDOW_SECONDS,
+            )
+            if decision.reason in {"redis_unavailable", "policy_unavailable"}:
+                raise HTTPException(status_code=503, detail="Rate-limit dependency unavailable.")
         if not decision.allowed:
             runtime_metrics.increment("rate_limit_hits")
             log_event(
@@ -347,6 +358,11 @@ async def analyze_message(
                     "request_id": request_id,
                     "retry_after_seconds": round(decision.retry_after_seconds, 2),
                     "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                },
+                headers={
+                    "Retry-After": str(max(1, int(decision.retry_after_seconds))),
+                    "X-RateLimit-Limit": str(decision.limit or settings.RATE_LIMIT_MAX_REQUESTS),
+                    "X-RateLimit-Remaining": "0",
                 },
             )
 
@@ -573,28 +589,35 @@ async def analyze_message(
                 assigned_to = assignment.assigned_to
 
         if not cache_hit and verdict_result.verdict in {"ESCALATE", "BLOCK"}:
-            await siem_forwarder.enqueue_outbox_event(
-                db,
-                SIEMEvent(
-                    event_type="conversation_blocked"
-                    if verdict_result.verdict == "BLOCK"
-                    else "alert_escalated",
-                    conversation_id=request.conv_id,
-                    risk_score=verdict_result.conversation_risk_score or int(verdict_result.score),
-                    signals=verdict_result.signals_triggered,
-                    severity="critical" if verdict_result.verdict == "BLOCK" else "high",
-                    tenant_id=tenant_id,
-                    application_id=application_id,
-                    extra={
-                        "audit_id": audit_id,
-                        "decision_source": verdict_result.decision_source,
-                        "assignment_id": assignment_id,
-                        "domain_profile": verdict_result.domain_profile,
-                        "taxonomy_categories": verdict_result.taxonomy_categories,
-                        "llm_provider": verdict_result.llm_provider,
-                    },
-                ),
-            )
+            try:
+                await siem_forwarder.enqueue_outbox_event(
+                    db,
+                    SIEMEvent(
+                        event_type="conversation_blocked"
+                        if verdict_result.verdict == "BLOCK"
+                        else "alert_escalated",
+                        conversation_id=request.conv_id,
+                        risk_score=verdict_result.conversation_risk_score or int(verdict_result.score),
+                        signals=verdict_result.signals_triggered,
+                        severity="critical" if verdict_result.verdict == "BLOCK" else "high",
+                        tenant_id=tenant_id,
+                        application_id=application_id,
+                        extra={
+                            "audit_id": audit_id,
+                            "decision_source": verdict_result.decision_source,
+                            "assignment_id": assignment_id,
+                            "domain_profile": verdict_result.domain_profile,
+                            "taxonomy_categories": verdict_result.taxonomy_categories,
+                            "llm_provider": verdict_result.llm_provider,
+                        },
+                    ),
+                )
+            except QueueSaturatedError as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="SIEM delivery queue is temporarily saturated.",
+                    headers={"Retry-After": str(max(1, int(settings.SIEM_POLL_INTERVAL_SECONDS)))},
+                ) from exc
 
         await db.commit()
 
@@ -607,8 +630,9 @@ async def analyze_message(
         )
 
         if not cache_hit and verdict_result.verdict in {"ESCALATE", "BLOCK"}:
-            await alert_queue.put(
-                _build_alert_event(
+            try:
+                alert_queue.put_nowait(
+                    _build_alert_event(
                     audit_id=audit_id,
                     request=request,
                     verdict_result=verdict_result,
@@ -617,8 +641,11 @@ async def analyze_message(
                     assigned_to=assigned_to,
                     tenant_id=tenant_id,
                     application_id=application_id,
+                    )
                 )
-            )
+            except asyncio.QueueFull:
+                runtime_metrics.increment("alert_queue_saturation_rejections")
+                log_event(logger, logging.ERROR, "alert_queue_saturated", tenant_id=tenant_id, audit_id=audit_id)
 
         response = _build_response(
             audit_id=audit_id,
@@ -653,6 +680,12 @@ async def analyze_message(
         )
         return response
 
+    except HTTPException:
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        raise
     except Exception as exc:
         try:
             await db.rollback()

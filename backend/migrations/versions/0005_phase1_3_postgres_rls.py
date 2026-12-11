@@ -135,6 +135,10 @@ def upgrade() -> None:
 
     # 7. Narrow SECURITY DEFINER pre-auth lookup functions (fixed search_path, fully qualified names)
     conn.execute(text("GRANT CREATE ON SCHEMA public TO guardaxis_auth_fn_owner"))
+    # The migrator is intentionally not the function owner.  Use its narrow,
+    # non-inheriting SET ROLE membership only while creating these functions;
+    # RESET ROLE before continuing with migration-owned schema work.
+    conn.execute(text("SET LOCAL ROLE guardaxis_auth_fn_owner"))
     conn.execute(
         text(
             """
@@ -245,6 +249,8 @@ def upgrade() -> None:
     conn.execute(
         text("ALTER FUNCTION public.fn_resolve_api_key_principal(text) OWNER TO guardaxis_auth_fn_owner")
     )
+
+    conn.execute(text("RESET ROLE"))
 
     conn.execute(
         text("REVOKE CREATE ON SCHEMA public FROM guardaxis_auth_fn_owner, guardaxis_migrator")

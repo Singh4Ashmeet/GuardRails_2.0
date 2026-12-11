@@ -35,8 +35,9 @@ class SessionStoreUnavailableError(RuntimeError):
 class RedisManager:
     """Use Redis when configured, failing closed on runtime errors."""
 
-    def __init__(self, redis_dsn: str) -> None:
+    def __init__(self, redis_dsn: str, *, local_environment: bool | None = None) -> None:
         self.redis_dsn = redis_dsn
+        self._local_environment = settings.is_local_env if local_environment is None else local_environment
         self._lock = Lock()
         self._memory_sessions: dict[str, tuple[float, dict[str, Any]]] = {}
         self._memory_rate_limits: dict[str, tuple[int, int]] = {}
@@ -44,6 +45,7 @@ class RedisManager:
         self._memory_siem_queues: dict[str, deque[dict[str, Any]]] = {}
         self._memory_kv: dict[str, tuple[float, Any]] = {}
         self._client = None
+        self._failure_policy_registry = None
         if redis_asyncio is not None and redis_dsn and redis_dsn.strip():
             try:
                 self._client = redis_asyncio.from_url(redis_dsn, decode_responses=True)
@@ -53,6 +55,18 @@ class RedisManager:
     @property
     def is_redis_available(self) -> bool:
         return self._client is not None
+
+    async def health_check(self) -> None:
+        """Perform a bounded real Redis operation without using the local fallback."""
+        if self._client is None:
+            raise SessionStoreUnavailableError("Redis client is not configured.")
+        try:
+            if await self._client.ping() is not True:
+                raise SessionStoreUnavailableError("Redis ping failed.")
+        except SessionStoreUnavailableError:
+            raise
+        except Exception as exc:
+            raise SessionStoreUnavailableError("Redis health check failed.") from exc
 
     def _cleanup_memory(self) -> None:
         now = time.time()
@@ -265,22 +279,86 @@ class RedisManager:
                 self._memory_sessions.pop(token_hash, None)
 
     async def rate_limit(self, identifier: str, action: str, max_per_minute: int) -> bool:
-        window_key = f"ratelimit:{identifier}:{action}:{int(time.time() // 60)}"
+        decision = await self.rate_limit_decision(
+            identifier=identifier,
+            action=action,
+            max_per_minute=max_per_minute,
+            window_seconds=60,
+        )
+        return decision.allowed
+
+    def configure_failure_policy(self, registry: object | None) -> None:
+        self._failure_policy_registry = registry
+
+    def _rate_limit_policy_mode(self) -> str:
+        registry = self._failure_policy_registry
+        if registry is None:
+            return "FAIL_CLOSED"
+        try:
+            rule = registry.rule("redis_rate_limiter")
+            mode = str(rule.get("mode", "FAIL_CLOSED"))
+            return mode if mode in {"FAIL_CLOSED", "REQUIRE_REVIEW"} else "FAIL_CLOSED"
+        except Exception:
+            return "FAIL_CLOSED"
+
+    async def rate_limit_decision(
+        self,
+        *,
+        identifier: str,
+        action: str,
+        max_per_minute: int,
+        window_seconds: int = 60,
+    ):
+        from backend.security.rate_limiter import DistributedRateLimiter, RateLimitDecision
+
+        if not self._local_environment and self._failure_policy_registry is None:
+            return RateLimitDecision(
+                allowed=False,
+                scope="dependency",
+                limit=max_per_minute,
+                remaining=0,
+                reason="policy_unavailable",
+            )
         if self._client is not None:
             try:
-                count = await self._client.incr(window_key)
-                if count == 1:
-                    await self._client.expire(window_key, 60)
-                return int(count) <= max_per_minute
+                return await DistributedRateLimiter(self).check(
+                    identifier=identifier,
+                    action=action,
+                    limit=max_per_minute,
+                    window_seconds=window_seconds,
+                )
             except Exception as exc:
                 log_event(logger, logging.WARNING, "redis_rate_limit_failed", error=type(exc).__name__)
 
+        if not self._local_environment:
+            return RateLimitDecision(
+                allowed=False,
+                scope="dependency",
+                limit=max_per_minute,
+                remaining=0,
+                reason="redis_unavailable",
+            )
+
+        window_key = f"ratelimit:{identifier}:{action}:{int(time.time() // window_seconds)}"
         with self._lock:
             self._cleanup_memory()
-            count, window_end = self._memory_rate_limits.get(window_key, (0, int(time.time()) + 60))
+            count, window_end = self._memory_rate_limits.get(
+                window_key,
+                (0, int(time.time()) + window_seconds),
+            )
             count += 1
             self._memory_rate_limits[window_key] = (count, window_end)
-            return count <= max_per_minute
+            allowed = count <= max_per_minute
+            retry_after = max(0, window_end - int(time.time()))
+            return RateLimitDecision(
+                allowed=allowed,
+                retry_after_seconds=float(retry_after if not allowed else 0),
+                scope=action,
+                limit=max_per_minute,
+                remaining=max(0, max_per_minute - count),
+                reset_after_seconds=float(retry_after),
+                reason="ok" if allowed else "limit_exhausted",
+            )
 
     async def enqueue_siem_event(
         self,

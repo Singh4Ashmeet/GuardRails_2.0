@@ -721,7 +721,7 @@ erDiagram
 - **Defense-in-Depth Principle:** PostgreSQL Row-Level Security (RLS) is **defense-in-depth**, never a substitute for trusted server-side identity, RBAC, and explicit `tenant_id` authorization checks in the application layer.
 - **PostgreSQL RLS Enforcement Design:**
   1. **Restricted App Role:** Application connects as non-superuser `guardaxis_app` with `NOBYPASSRLS` (verified at startup/CI).
-  2. **Separate Owner / Migration Role:** Schema migrations run as `guardaxis_migrator` (table owner); `guardaxis_app` does not own tenant tables.
+  2. **Separate Owner / Migration Role:** Schema migrations run as `guardaxis_migrator` (table owner); `guardaxis_app` does not own tenant tables. The migrator has only `SET TRUE`, `INHERIT FALSE`, `ADMIN FALSE` membership in the two NOLOGIN function-owner roles required for ownership transfer; it has no application, broker, or control-plane membership.
   3. **Forced RLS:** Every tenant-scoped table (`tenant_id VARCHAR(64) NOT NULL`) enables `ALTER TABLE ... ENABLE ROW LEVEL SECURITY` and `ALTER TABLE ... FORCE ROW LEVEL SECURITY`, with predicate:
      `tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::varchar(64)` (in `USING` and `WITH CHECK`).
   4. **Transaction-Scoped Context & Pool Safety:** Every request and background-worker transaction executes `SELECT set_config('app.current_tenant_id', :tenant_id, true)` (transaction-local `is_local=true`, cleared automatically on `COMMIT`/`ROLLBACK`). If `:tenant_id` is absent, empty, or malformed, `set_config` is not called (or rejects before query), and `NULLIF(..., '')` evaluates to `NULL`, causing `tenant_id = NULL` to **fail closed (0 rows returned / writes rejected)**.
@@ -953,7 +953,7 @@ See [docs/adr/README.md](adr/README.md) for the active ADR index:
 
 ## 56. Q2.1.3.8 release verification boundary
 
-Migration head: `0016_q2_binding_provisioning`. The migration adds non-secret provisioning evidence and marks pre-existing active bindings as `legacy_unverified`; runtime resolution requires verified evidence.
+Migration head: `0017_phase2_failure_policy_store`. Migration `0016_q2_binding_provisioning` adds non-secret provisioning evidence and marks pre-existing active bindings as `legacy_unverified`; migration `0017_phase2_failure_policy_store` adds durable signed Failure Policy artifacts and active/LKG pointers. Runtime resolution requires verified OpenBao evidence.
 
 The release audit separates implemented, tested locally, tested in CI, and requires live OpenBao. A skipped live test is not a pass. PostgreSQL 16 RLS, ownership, authorization-broker, retention, export-manifest, binding-lock, and rewrap checks require the disposable PostgreSQL CI job or an equivalent isolated environment. OpenBao provisioning, runtime AppRole, rotation, outage recovery, and historical decrypt require the TLS OpenBao 2.7.3 harness.
 

@@ -25,6 +25,7 @@ def upgrade() -> None:
     if conn.dialect.name != "postgresql":
         return
 
+    conn.execute(text("SET LOCAL ROLE guardaxis_audit_fn_owner"))
     conn.execute(
         text(
             "DROP FUNCTION IF EXISTS public.fn_append_control_plane_audit_event("
@@ -307,6 +308,7 @@ def upgrade() -> None:
             "varchar, varchar, varchar, varchar, varchar, varchar, jsonb) OWNER TO guardaxis_audit_fn_owner"
         )
     )
+    conn.execute(text("RESET ROLE"))
 
 
 def downgrade() -> None:

@@ -48,7 +48,8 @@ def test_postgres_rls_role_separation_and_adversarial_isolation(monkeypatch):
     cfg.set_main_option("sqlalchemy.url", sync_admin_dsn)
     command.upgrade(cfg, "0005_phase1_3_postgres_rls")
 
-    mig_engine = create_engine(sync_admin_dsn)
+    mig_engine = create_engine(sync_mig_dsn)
+    admin_engine = create_engine(sync_admin_dsn)
     app_engine = create_engine(sync_app_dsn)
 
     try:
@@ -216,7 +217,7 @@ def test_postgres_rls_role_separation_and_adversarial_isolation(monkeypatch):
             ).one()
             assert key_res == ("org_a", "app_a")
 
-        with mig_engine.begin() as conn:
+        with admin_engine.begin() as conn:
             conn.execute(text("CREATE SCHEMA IF NOT EXISTS evil_shadow"))
             conn.execute(
                 text("CREATE TABLE IF NOT EXISTS evil_shadow.organizations (id varchar(64), slug varchar(64), status varchar(32))")
@@ -268,4 +269,5 @@ def test_postgres_rls_role_separation_and_adversarial_isolation(monkeypatch):
         asyncio.run(_async_pool_and_startup_checks())
     finally:
         mig_engine.dispose()
+        admin_engine.dispose()
         app_engine.dispose()

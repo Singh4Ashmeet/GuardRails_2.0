@@ -37,7 +37,11 @@ from backend.services.openbao_client import OpenBaoError
 from backend.services.circuit_breaker import llm_circuit_breaker
 from backend.services.metric_collector import metric_collector
 from backend.services.redis_manager import SessionStoreUnavailableError, redis_manager
-from backend.services.siem_forwarder import siem_forwarder
+from backend.services.siem_forwarder import (
+    QueueSaturatedError,
+    ReplayRejectedError,
+    siem_forwarder,
+)
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
@@ -861,13 +865,33 @@ async def replay_siem_dead_letter_event(
 ):
     if not identity.tenant_id:
         raise HTTPException(status_code=403, detail="Tenant context is required for dead-letter replay.")
-    row = await siem_forwarder.replay_dead_letter_event(
-        db,
-        tenant_id=identity.tenant_id,
-        event_id=event_id,
-        actor_id=identity.analyst_id,
-        reason=reason,
+    rate_decision = await redis_manager.rate_limit_decision(
+        identifier=f"tenant:{identity.tenant_id}:analyst:{identity.analyst_id}",
+        action="dlq_replay",
+        max_per_minute=settings.ANALYST_WRITE_RATE_LIMIT_PER_MINUTE,
+        window_seconds=60,
     )
+    if rate_decision.reason in {"redis_unavailable", "policy_unavailable"}:
+        raise HTTPException(status_code=503, detail="Rate-limit dependency unavailable.")
+    if not rate_decision.allowed:
+        raise HTTPException(status_code=429, detail="Replay rate limit exceeded.")
+    try:
+        row = await siem_forwarder.replay_dead_letter_event(
+            db,
+            tenant_id=identity.tenant_id,
+            event_id=event_id,
+            actor_id=identity.analyst_id,
+            reason=reason,
+        )
+    except QueueSaturatedError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=503, detail="SIEM delivery queue is temporarily saturated.") from exc
+    except ReplayRejectedError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=503 if exc.retryable else 409,
+            detail="Dead-letter replay rejected by current security controls.",
+        ) from exc
     if row is None:
         raise HTTPException(status_code=404, detail="Dead-letter SIEM event not found.")
     await db.commit()

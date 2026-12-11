@@ -15,7 +15,7 @@ import json
 import uuid
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.db.models import AuditEvent
@@ -40,6 +40,65 @@ CONTROL_PLANE_EVENT_TYPES: frozenset[str] = frozenset(
         "openbao_lifecycle_transition_rejected",
     }
 )
+
+
+async def append_platform_audit_event(
+    db: AsyncSession,
+    *,
+    event_type: str,
+    details: dict[str, Any] | None = None,
+) -> AuditEvent:
+    """Append a safe platform event using the existing canonical AuditEvent chain.
+
+    Policy lifecycle events contain only identifiers, versions, digests, and safe
+    reason categories. PostgreSQL advisory locking serializes the platform chain
+    across processes; SQLite relies on its transaction writer serialization.
+    """
+    bind = db.get_bind()
+    if getattr(getattr(bind, "dialect", None), "name", None) == "postgresql":
+        await db.execute(
+            text(
+                "SELECT pg_catalog.pg_advisory_xact_lock(" \
+                "pg_catalog.hashtextextended('audit_chain:platform', 0))"
+            )
+        )
+    row = (
+        await db.execute(
+            select(AuditEvent.content_hash, AuditEvent.chain_seq)
+            .where(AuditEvent.audit_scope == "platform")
+            .where(AuditEvent.tenant_id.is_(None))
+            .order_by(AuditEvent.chain_seq.desc().nullslast(), AuditEvent.created_at.desc(), AuditEvent.id.desc())
+            .limit(1)
+        )
+    ).first()
+    prev_hash = row[0] if row else GENESIS_HASH
+    next_seq = (int(row[1]) + 1) if row and row[1] is not None else 1
+    safe_details = dict(details or {})
+    content_hash = compute_audit_event_hash_v2(
+        prev_hash=prev_hash,
+        audit_scope="platform",
+        tenant_id=None,
+        event_type=event_type,
+        analyst_id=None,
+        conversation_id=None,
+        details=safe_details,
+    )
+    event = AuditEvent(
+        id=uuid.uuid4().hex,
+        audit_scope="platform",
+        chain_version=2,
+        chain_seq=next_seq,
+        tenant_id=None,
+        event_type=event_type,
+        analyst_id=None,
+        conversation_id=None,
+        details=safe_details,
+        prev_hash=prev_hash,
+        content_hash=content_hash,
+    )
+    db.add(event)
+    await db.flush()
+    return event
 
 
 def canonical_json(details: dict[str, Any] | None) -> str:

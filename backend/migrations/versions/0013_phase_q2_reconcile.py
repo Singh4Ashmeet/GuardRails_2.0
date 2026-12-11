@@ -130,7 +130,9 @@ def upgrade() -> None:
         )
     )
 
-    # 3. Reconcile public.hash_api_key(text) without pgcrypto dependency
+    # 3. Reconcile function bodies under the dedicated NOLOGIN owner role.
+    conn.execute(text("SET LOCAL ROLE guardaxis_audit_fn_owner"))
+    # Reconcile public.hash_api_key(text) without pgcrypto dependency
     conn.execute(
         text(
             """
@@ -470,7 +472,6 @@ def upgrade() -> None:
             "OWNER TO guardaxis_audit_fn_owner"
         )
     )
-
     fn_rows = conn.execute(
         text(
             """
@@ -523,6 +524,7 @@ def upgrade() -> None:
             "varchar, varchar, varchar, varchar, varchar, varchar, jsonb) TO guardaxis_control_plane"
         )
     )
+    conn.execute(text("RESET ROLE"))
 
 
 def downgrade() -> None:

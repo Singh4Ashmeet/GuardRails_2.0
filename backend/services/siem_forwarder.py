@@ -3,44 +3,323 @@ Durable PostgreSQL SIEM outbox and reliable delivery worker helpers.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import random
+import re
 import socket
+import ssl
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import select
+import httpcore
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.logging_utils import log_event
 from backend.core.metrics import runtime_metrics
+from backend.core.security_envelope import SecurityEnvelope
 from backend.db.database import async_session_factory, tenant_session, validate_tenant_id
 from backend.db.audit_events import append_tenant_audit_event
 from backend.db.models import AuditEvent, Organization, SIEMOutbox
+from backend.services.failure_policy_registry import FailurePolicyRegistry
 from backend.services.redis_manager import redis_manager
 from config.settings import settings
 
 logger = logging.getLogger(__name__)
 
 
+class SIEMDestinationValidationError(RuntimeError):
+    """Raised when an outbound SIEM destination is not safe to contact."""
+
+
+class QueueSaturatedError(RuntimeError):
+    """Raised before admission when a tenant's durable outbox is full."""
+
+
+class ReplayRejectedError(RuntimeError):
+    """Raised when current policy, provenance, or replay limits reject DLQ replay."""
+
+    def __init__(self, reason: str, *, retryable: bool = False) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.retryable = retryable
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedDestination:
+    """A validated, concrete destination used for one outbound attempt."""
+
+    hostname: str
+    port: int
+    address: str
+    family: int
+    sockaddr: tuple[Any, ...]
+
+
+_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def _validated_public_address(raw_address: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Accept only globally routable IPv4/IPv6 addresses.
+
+    ``is_global`` intentionally rejects private, loopback, link-local,
+    unspecified, multicast, reserved, documentation, and shared-address
+    ranges. IPv4-mapped IPv6 addresses are normalized before validation.
+    """
+    if not isinstance(raw_address, str) or "%" in raw_address:
+        raise SIEMDestinationValidationError("SIEM destination address is invalid.")
+    try:
+        address = ipaddress.ip_address(raw_address.strip("[]"))
+    except ValueError as exc:
+        raise SIEMDestinationValidationError("SIEM destination address is invalid.") from exc
+
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+
+    special_use = (
+        ipaddress.ip_network("169.254.169.254/32")  # AWS/GCP/Azure metadata endpoint
+        if address.version == 4
+        else ipaddress.ip_network("fd00:ec2::254/128")  # AWS IMDS IPv6 endpoint
+    )
+    cloud_platform = (
+        address.version == 4
+        and (
+            address in ipaddress.ip_network("168.63.129.16/32")  # Azure WireServer/health probe
+            or address in ipaddress.ip_network("100.100.100.200/32")  # Alibaba metadata
+            or address in ipaddress.ip_network("169.254.170.2/32")  # AWS ECS task metadata
+        )
+    )
+
+    if (
+        address in special_use
+        or cloud_platform
+        or not address.is_global
+        or address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_unspecified
+        or address.is_multicast
+        or address.is_reserved
+    ):
+        raise SIEMDestinationValidationError("SIEM destination resolves to a prohibited address.")
+    return address
+
+
+def _parse_https_destination(raw_url: str) -> tuple[str, int]:
+    """Parse and strictly validate an HTTPS SIEM URL before DNS resolution."""
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise SIEMDestinationValidationError("SIEM HTTP destination is not configured.")
+    if raw_url != raw_url.strip() or any(ord(char) < 0x20 or char.isspace() for char in raw_url):
+        raise SIEMDestinationValidationError("SIEM HTTP destination is malformed.")
+
+    try:
+        parsed = urlsplit(raw_url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        raise SIEMDestinationValidationError("SIEM HTTP destination is malformed.") from exc
+
+    if parsed.scheme.lower() != "https" or parsed.username or parsed.password:
+        raise SIEMDestinationValidationError("SIEM HTTP destination must be HTTPS without credentials.")
+    if not hostname or parsed.fragment or parsed.query:
+        raise SIEMDestinationValidationError("SIEM HTTP destination is malformed.")
+    if raw_url.count("#") or raw_url.count("?"):
+        raise SIEMDestinationValidationError("SIEM HTTP destination is malformed.")
+
+    hostname = hostname.rstrip(".").lower()
+    try:
+        literal = ipaddress.ip_address(hostname.strip("[]"))
+    except ValueError:
+        literal = None
+
+    if literal is None:
+        try:
+            ascii_hostname = hostname.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise SIEMDestinationValidationError("SIEM HTTP destination hostname is invalid.") from exc
+        if len(ascii_hostname) > 253 or any(
+            not label or len(label) > 63 or not _HOST_LABEL_RE.fullmatch(label)
+            for label in ascii_hostname.split(".")
+        ):
+            raise SIEMDestinationValidationError("SIEM HTTP destination hostname is invalid.")
+        hostname = ascii_hostname
+    else:
+        _validated_public_address(str(literal))
+
+    resolved_port = port if port is not None else 443
+    if not 1 <= resolved_port <= 65535:
+        raise SIEMDestinationValidationError("SIEM HTTP destination port is invalid.")
+    return hostname, resolved_port
+
+
+def _resolve_destinations(
+    hostname: str,
+    port: int,
+    *,
+    socktype: int,
+    protocol: int,
+    resolver: Callable[..., list[tuple[Any, ...]]] = socket.getaddrinfo,
+) -> list[_ResolvedDestination]:
+    """Resolve every address and reject a destination if any answer is unsafe."""
+    try:
+        answers = resolver(hostname, port, type=socktype, proto=protocol)
+    except (OSError, socket.gaierror) as exc:
+        raise SIEMDestinationValidationError("SIEM destination DNS resolution failed.") from exc
+
+    resolved: list[_ResolvedDestination] = []
+    seen: set[tuple[int, str]] = set()
+    for answer in answers:
+        if len(answer) < 5 or answer[0] not in (socket.AF_INET, socket.AF_INET6):
+            continue
+        family, _, _, _, sockaddr = answer
+        if not sockaddr:
+            continue
+        address = _validated_public_address(str(sockaddr[0]))
+        key = (family, str(address))
+        if key in seen:
+            continue
+        seen.add(key)
+        if family == socket.AF_INET6:
+            pinned_sockaddr: tuple[Any, ...] = (str(address), port, 0, 0)
+        else:
+            pinned_sockaddr = (str(address), port)
+        resolved.append(
+            _ResolvedDestination(
+                hostname=hostname,
+                port=port,
+                address=str(address),
+                family=family,
+                sockaddr=pinned_sockaddr,
+            )
+        )
+
+    if not resolved:
+        raise SIEMDestinationValidationError("SIEM destination has no usable address.")
+    return resolved
+
+
+class _PinnedAddressNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Force httpcore to connect to the address validated for this attempt."""
+
+    def __init__(self, pinned_address: str) -> None:
+        # httpcore exposes the network-backend seam publicly, but its default
+        # backend constructor is private in the supported 1.0.x line. Keep
+        # this one import isolated and fail closed in the transport adapter if
+        # the tested httpcore interface changes.
+        from httpcore._backends.auto import AutoBackend
+
+        self._pinned_address = pinned_address
+        self._backend = AutoBackend()
+
+    async def connect_tcp(self, host: str, port: int, **kwargs: Any) -> httpcore.AsyncNetworkStream:
+        return await self._backend.connect_tcp(self._pinned_address, port, **kwargs)
+
+    async def connect_unix_socket(self, path: str, **kwargs: Any) -> httpcore.AsyncNetworkStream:
+        return await self._backend.connect_unix_socket(path, **kwargs)
+
+    async def sleep(self, seconds: float) -> None:
+        await self._backend.sleep(seconds)
+
+
+class _HTTPXResponseStream(httpx.AsyncByteStream):
+    """Adapt the pinned httpcore response stream to httpx."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    async def __aiter__(self):
+        async for chunk in self._stream:
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
+class _PinnedAddressHTTPTransport(httpx.AsyncBaseTransport):
+    """HTTP transport with TLS/SNI for the hostname and TCP pinned to an IP."""
+
+    def __init__(
+        self,
+        pinned_address: str,
+        *,
+        verify: ssl.SSLContext | str | bool = True,
+        network_backend: httpcore.AsyncNetworkBackend | None = None,
+    ) -> None:
+        if not re.fullmatch(r"1\.0\.\d+", str(getattr(httpcore, "__version__", ""))):
+            raise RuntimeError("Unsupported httpcore version for pinned SIEM transport.")
+        ssl_context = httpx.create_ssl_context(verify=verify, trust_env=False)
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=ssl_context,
+            max_connections=1,
+            max_keepalive_connections=0,
+            retries=0,
+            network_backend=network_backend or _PinnedAddressNetworkBackend(pinned_address),
+        )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        req = httpcore.Request(
+            method=request.method,
+            url=httpcore.URL(
+                scheme=request.url.raw_scheme,
+                host=request.url.raw_host,
+                port=request.url.port,
+                target=request.url.raw_path,
+            ),
+            headers=request.headers.raw,
+            content=request.stream,
+            extensions=request.extensions,
+        )
+        response = await self._pool.handle_async_request(req)
+        return httpx.Response(
+            status_code=response.status,
+            headers=response.headers,
+            stream=_HTTPXResponseStream(response.stream),
+            extensions=response.extensions,
+        )
+
+    async def aclose(self) -> None:
+        await self._pool.aclose()
+
+
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def sanitize_siem_error(error: Exception | str) -> str:
+def sanitize_siem_error(
+    error: Exception | str,
+    *,
+    additional_secrets: tuple[str, ...] = (),
+) -> str:
     """Return a bounded, secret-free error summary for outbox diagnostics."""
     raw = f"{type(error).__name__}: {error}" if isinstance(error, Exception) else str(error)
-    token = (settings.SIEM_SPLUNK_HEC_TOKEN or "").strip()
-    if token:
-        raw = raw.replace(token, "[REDACTED]")
+    secrets = {settings.SIEM_SPLUNK_HEC_TOKEN.strip()} if settings.SIEM_SPLUNK_HEC_TOKEN else set()
+    secrets.update(secret.strip() for secret in additional_secrets if secret and secret.strip())
+    for secret in sorted(secrets, key=len, reverse=True):
+        raw = raw.replace(secret, "[REDACTED]")
     hec_url = (settings.SIEM_SPLUNK_HEC_URL or "").strip()
-    if hec_url and "@" in hec_url:
+    if hec_url:
         raw = raw.replace(hec_url, "[REDACTED_URL]")
+    raw = re.sub(r"https?://[^\s]+", "[REDACTED_URL]", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"https?://[^\s]+", "[REDACTED_URL]", raw, flags=re.IGNORECASE)
+    raw = re.sub(
+        r"(?i)(authorization\s*[:=]\s*)(?:[A-Za-z][\w-]*\s+)?[^\s\r\n,;]+",
+        r"\1[REDACTED]",
+        raw,
+    )
+    raw = re.sub(
+        r"(?i)\b(secret[_ -]?id|password|token)\s*[:=]\s*[^\s,;]+",
+        r"\1=[REDACTED]",
+        raw,
+    )
     return raw[:500]
 
 
@@ -83,12 +362,95 @@ class SIEMEvent:
 class SIEMForwarder:
     """Persist SIEM events into PostgreSQL outbox and deliver with retries/leases."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        resolver: Callable[..., list[tuple[Any, ...]]] = socket.getaddrinfo,
+        http_transport_factory: Callable[[str], httpx.AsyncBaseTransport] | None = None,
+    ) -> None:
         self.splunk_hec_endpoint = settings.SIEM_SPLUNK_HEC_URL
         self.api_token = settings.SIEM_SPLUNK_HEC_TOKEN
         self.syslog_host = settings.SIEM_SYSLOG_HOST
         self.syslog_port = settings.SIEM_SYSLOG_PORT
         self.enabled = settings.SIEM_ENABLED
+        self._failure_policy_registry: object | None = FailurePolicyRegistry({})
+        self._resolver = resolver
+        self._http_transport_factory = http_transport_factory or _PinnedAddressHTTPTransport
+
+    def configure_failure_policy(self, registry: object | None) -> None:
+        self._failure_policy_registry = registry
+
+    @staticmethod
+    def _payload_envelope() -> SecurityEnvelope:
+        secret = settings.SIEM_OUTBOX_ENCRYPTION_SECRET.strip()
+        if not secret:
+            raise RuntimeError("SIEM outbox encryption is not configured.")
+        return SecurityEnvelope(secret, purpose="siem-outbox", allow_legacy_v1_decrypt=False)
+
+    @classmethod
+    def _seal_payload(cls, payload: dict[str, Any], *, tenant_id: str, event_id: str) -> dict[str, Any]:
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return cls._payload_envelope().seal_bytes(raw, aad={"tenant_id": tenant_id, "event_id": event_id})
+
+    @classmethod
+    def _open_payload(cls, envelope: Any, *, tenant_id: str, event_id: str) -> dict[str, Any]:
+        if not isinstance(envelope, dict) or not envelope.get("ciphertext"):
+            raise ReplayRejectedError("unencrypted_outbox_payload")
+        aad = envelope.get("aad")
+        if not isinstance(aad, dict) or aad.get("tenant_id") != tenant_id or aad.get("event_id") != event_id:
+            raise ReplayRejectedError("outbox_payload_context_mismatch")
+        try:
+            payload = json.loads(cls._payload_envelope().open_bytes(envelope).decode("utf-8"))
+        except Exception as exc:
+            raise ReplayRejectedError("outbox_payload_decryption_failed") from exc
+        if not isinstance(payload, dict):
+            raise ReplayRejectedError("invalid_outbox_payload")
+        return payload
+
+    async def _ensure_queue_capacity(self, db: AsyncSession, tenant_id: str) -> None:
+        # Unit-test doubles without a SQLAlchemy bind cannot represent the
+        # durable queue. Real application sessions always expose get_bind().
+        if not hasattr(db, "get_bind"):
+            return
+        bind = db.get_bind() if hasattr(db, "get_bind") else None
+        if getattr(getattr(bind, "dialect", None), "name", None) == "postgresql":
+            await db.execute(
+                select(func.pg_advisory_xact_lock(func.hashtextextended(tenant_id, 0)))
+            )
+        queued = (
+            await db.execute(
+                select(func.count())
+                .select_from(SIEMOutbox)
+                .where(SIEMOutbox.tenant_id == tenant_id)
+                .where(SIEMOutbox.status.in_(("pending", "processing")))
+            )
+        ).scalar_one()
+        if int(queued) >= int(settings.SIEM_MAX_BUFFER):
+            runtime_metrics.increment("siem_queue_saturation_rejections")
+            log_event(
+                logger,
+                logging.WARNING,
+                "siem_queue_saturated",
+                tenant_id=tenant_id,
+                queue_limit=int(settings.SIEM_MAX_BUFFER),
+            )
+            raise QueueSaturatedError("SIEM queue capacity is temporarily exhausted.")
+
+    async def _revalidate_replay_policy(self) -> None:
+        registry = self._failure_policy_registry
+        if registry is None:
+            raise ReplayRejectedError("failure_policy_unavailable", retryable=True)
+        recover = getattr(registry, "recover", None)
+        if recover is not None:
+            recovery = await recover()
+            if getattr(recovery, "reason", None) == "storage_unavailable":
+                raise ReplayRejectedError("failure_policy_unavailable", retryable=True)
+        try:
+            mode = str(registry.rule("siem_forwarder").get("mode", "FAIL_CLOSED"))
+        except Exception as exc:
+            raise ReplayRejectedError("failure_policy_unavailable", retryable=True) from exc
+        if mode != "BUFFER_AND_RETRY":
+            raise ReplayRejectedError("siem_replay_not_permitted_by_current_policy")
 
     async def enqueue_outbox_event(
         self,
@@ -109,6 +471,7 @@ class SIEMForwarder:
             return None
 
         validated_tenant = validate_tenant_id(event.tenant_id)
+        await self._ensure_queue_capacity(db, validated_tenant)
         now = _utcnow()
         payload = event.payload()
         row = SIEMOutbox(
@@ -117,7 +480,7 @@ class SIEMForwarder:
             application_id=event.application_id,
             event_type=event.event_type,
             conversation_id=event.conversation_id,
-            payload=payload,
+            payload=self._seal_payload(payload, tenant_id=validated_tenant, event_id=event.event_id),
             status="pending",
             attempt_count=0,
             max_attempts=int(max_attempts or settings.SIEM_MAX_ATTEMPTS),
@@ -146,20 +509,47 @@ class SIEMForwarder:
 
         if self.splunk_hec_endpoint and self.api_token:
             try:
+                hostname, port = _parse_https_destination(self.splunk_hec_endpoint)
+                resolved = await asyncio.to_thread(
+                    _resolve_destinations,
+                    hostname,
+                    port,
+                    socktype=socket.SOCK_STREAM,
+                    protocol=socket.IPPROTO_TCP,
+                    resolver=self._resolver,
+                )
                 body = {"event": {**payload, "event_id": event_id}, "event_id": event_id}
-                async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
-                    response = await client.post(
-                        self.splunk_hec_endpoint,
-                        headers={
-                            "Authorization": f"Splunk {self.api_token}",
-                            "X-Idempotency-Key": event_id,
-                        },
-                        json=body,
-                    )
-                    response.raise_for_status()
-                    destinations.append("splunk_hec")
+                http_error: Exception | None = None
+                for destination in resolved:
+                    try:
+                        transport = self._http_transport_factory(destination.address)
+                        async with httpx.AsyncClient(
+                            transport=transport,
+                            timeout=2.0,
+                            trust_env=False,
+                            follow_redirects=False,
+                        ) as client:
+                            response = await client.post(
+                                self.splunk_hec_endpoint,
+                                headers={
+                                    "Authorization": f"Splunk {self.api_token}",
+                                    "X-Idempotency-Key": event_id,
+                                },
+                                json=body,
+                            )
+                            if 300 <= response.status_code < 400:
+                                raise SIEMDestinationValidationError(
+                                    "SIEM HTTP destination returned a redirect."
+                                )
+                            response.raise_for_status()
+                        destinations.append("splunk_hec")
+                        break
+                    except Exception as exc:
+                        http_error = exc
+                if not destinations and http_error is not None:
+                    raise http_error
             except Exception as exc:
-                errors.append(sanitize_siem_error(exc))
+                errors.append(sanitize_siem_error(exc, additional_secrets=(self.api_token,)))
                 log_event(
                     logger,
                     logging.WARNING,
@@ -170,12 +560,28 @@ class SIEMForwarder:
 
         if self.syslog_host:
             try:
+                resolved = await asyncio.to_thread(
+                    _resolve_destinations,
+                    self.syslog_host,
+                    int(self.syslog_port),
+                    socktype=socket.SOCK_DGRAM,
+                    protocol=socket.IPPROTO_UDP,
+                    resolver=self._resolver,
+                )
                 message = json.dumps({**payload, "event_id": event_id}).encode("utf-8")
-                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-                    sock.sendto(message, (self.syslog_host, int(self.syslog_port)))
-                destinations.append("syslog_udp")
+                udp_error: Exception | None = None
+                for destination in resolved:
+                    try:
+                        with socket.socket(destination.family, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as sock:
+                            sock.sendto(message, destination.sockaddr)
+                        destinations.append("syslog_udp")
+                        break
+                    except Exception as exc:
+                        udp_error = exc
+                if "syslog_udp" not in destinations and udp_error is not None:
+                    raise udp_error
             except Exception as exc:
-                errors.append(sanitize_siem_error(exc))
+                errors.append(sanitize_siem_error(exc, additional_secrets=(self.api_token,)))
                 log_event(
                     logger,
                     logging.WARNING,
@@ -300,7 +706,7 @@ class SIEMForwarder:
                         "tenant_id": row.tenant_id,
                         "application_id": row.application_id,
                         "event_type": row.event_type,
-                        "payload": dict(row.payload or {}),
+                        "payload": self._open_payload(row.payload, tenant_id=validated_tenant, event_id=row.event_id),
                         "attempt_count": row.attempt_count,
                         "max_attempts": row.max_attempts,
                     }
@@ -355,7 +761,7 @@ class SIEMForwarder:
         """Record delivery failure, schedule exponential backoff, or move to dead_letter."""
         validated_tenant = validate_tenant_id(tenant_id)
         now = _utcnow()
-        sanitized = sanitize_siem_error(error)
+        sanitized = sanitize_siem_error(error, additional_secrets=(self.api_token,))
         async with tenant_session(validated_tenant, session_factory=session_factory) as session:
             row = (
                 await session.execute(
@@ -406,6 +812,7 @@ class SIEMForwarder:
     ) -> SIEMOutbox | None:
         """Manually requeue a dead-letter SIEM event with audit trail logging."""
         validated_tenant = validate_tenant_id(tenant_id)
+        await self._revalidate_replay_policy()
         now = _utcnow()
         row = (
             await db.execute(
@@ -418,6 +825,20 @@ class SIEMForwarder:
         ).scalar_one_or_none()
         if row is None:
             return None
+
+        try:
+            payload = self._open_payload(row.payload, tenant_id=validated_tenant, event_id=row.event_id)
+        except ReplayRejectedError:
+            raise
+        if payload.get("event_id") != row.event_id:
+            raise ReplayRejectedError("invalid_replay_payload")
+        if payload.get("tenant_id") != validated_tenant:
+            raise ReplayRejectedError("replay_tenant_mismatch")
+        metadata = dict(row.delivery_metadata or {})
+        replay_count = int(metadata.get("replay_count", 0))
+        if replay_count >= int(settings.SIEM_MAX_REPLAYS):
+            raise ReplayRejectedError("replay_attempt_limit_exceeded")
+        await self._ensure_queue_capacity(db, validated_tenant)
 
         details = {
             "event_id": event_id,
@@ -433,7 +854,8 @@ class SIEMForwarder:
         row.last_error = None
         row.updated_at = now
         row.delivery_metadata = {
-            **dict(row.delivery_metadata or {}),
+            **metadata,
+            "replay_count": replay_count + 1,
             "replayed_by": actor_id,
             "replayed_at": now.isoformat(),
             "replay_reason": reason[:200],

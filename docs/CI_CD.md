@@ -18,14 +18,16 @@ All CI jobs run independently in parallel before any deployment gate. The securi
 2. **`postgres-integration`** (`Security Release Gate (PostgreSQL 16, Redis, OpenBao 2.7.3)`):
    - Spins up disposable `postgres:16-alpine`, `redis:7-alpine`, and the pinned `ghcr.io/openbao/openbao:2.7.3` TLS harness.
    - Generates ephemeral TLS material, initializes/unseals OpenBao, creates a restricted provisioning AppRole, and configures tenant fixtures. Runtime tests receive only the provisioning identity; the root token is never exported to tests.
-   - Creates independent disposable PostgreSQL role credentials for `guardaxis_migrator`, `guardaxis_app`, `guardaxis_control_plane`, and `guardaxis_auth_broker`.
+   - Creates independent disposable PostgreSQL role credentials and the narrowly scoped `SET TRUE`, `INHERIT FALSE`, `ADMIN FALSE` memberships from `guardaxis_migrator` to the two NOLOGIN function-owner roles.
+   - Runs the complete migration chain as `guardaxis_migrator` before the security suites.
    - Runs the PostgreSQL role/RLS, migration, broker, binding, retention, export, OpenBao provisioning, and live AppRole suites.
+   - Includes the PostgreSQL-backed signed Failure Policy persistence, recovery, RLS, and cross-process concurrency tests.
    - Parses the JUnit report and fails if any required test is skipped or if the report is missing. Uploads `security-gate-junit.xml` as sanitized evidence.
    - Always tears down the OpenBao container and its ephemeral volume.
 3. **`migration-validation`** (`Alembic Migration Graph & Fresh Upgrade`):
-   - Verifies a single Alembic head (`0016_q2_binding_provisioning`).
-   - Provisions isolated non-superuser PostgreSQL roles (`guardaxis_migrator`, `guardaxis_app`, `guardaxis_auth_fn_owner`, `guardaxis_control_plane`, `guardaxis_auth_broker`, `guardaxis_audit_fn_owner`) in a disposable database.
-   - Runs `alembic upgrade head` twice (fresh upgrade + idempotency check), downgrades to `0015_q2_binding_lock_helper`, re-upgrades to `0016`, and prints `alembic current`.
+   - Verifies a single Alembic head (`0017_phase2_failure_policy_store`).
+   - Provisions isolated non-superuser PostgreSQL roles in a disposable database, including only the two explicit migration-owner memberships required for function ownership transfers.
+   - Runs `alembic upgrade head` twice as `guardaxis_migrator` (fresh upgrade + idempotency check), downgrades to `0016_q2_binding_provisioning`, re-upgrades to `0017`, and prints `alembic current`.
 4. **`frontend`** (`Frontend Lint & Production Build`):
    - Installs dependencies in `frontend/` using `npm ci` (enforcing `frontend/package-lock.json`).
    - Runs `npm run lint` (`eslint src --ext .js,.jsx`) and `npm run build` (`vite build`).
@@ -33,7 +35,7 @@ All CI jobs run independently in parallel before any deployment gate. The securi
    - Scans all tracked files (`git ls-files`) for forbidden files (`.env`, `*.sqlite3`, `*.db`, `*.pem`, `*.key`) and secret patterns (private keys, GitHub/OpenBao tokens, Render deploy hook URLs).
 
 ## 3. Runtime Versions
-- **Python:** `3.11` (dependencies from `requirements.txt`, plus `asyncpg==0.30.0` and `psycopg2-binary==2.9.10` for PostgreSQL drivers in CI).
+- **Python:** `3.11` (dependencies from `requirements.txt`, including the bounded `pytest-timeout` test dependency, plus `asyncpg==0.30.0` and `psycopg2-binary==2.9.10` for PostgreSQL drivers in CI).
 - **Node.js:** `20` (matching `frontend/Dockerfile`), using `npm` with `frontend/package-lock.json`.
 
 ## 4. Disposable Test Services

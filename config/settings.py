@@ -47,6 +47,13 @@ class Settings(BaseSettings):
     DATABASE_URL: str = Field(default_factory=_default_sqlite_url)
     MIGRATION_DATABASE_URL: str = ""
     REDIS_DSN: str = "redis://localhost:6379/0"
+    HEALTH_CHECK_TIMEOUT_SECONDS: float = Field(default=2.0, gt=0, le=10)
+    HEALTH_CACHE_MAX_AGE_SECONDS: float = Field(default=5.0, gt=0, le=60)
+    HEALTH_REFRESH_INTERVAL_SECONDS: float = Field(default=1.0, gt=0, le=60)
+    # Comma-separated key_id=urlsafe-base64-public-key entries. Private keys
+    # are never accepted by runtime configuration.
+    FAILURE_POLICY_TRUSTED_KEYS: str = ""
+    FAILURE_POLICY_REVOKED_KEYS: str = ""
 
     # Security / Auth / Sessions (fail-closed defaults)
     API_KEYS: str = ""
@@ -64,6 +71,7 @@ class Settings(BaseSettings):
     ENABLE_RESPONSE_ENCRYPTION: bool = False
     ENCRYPTION_HEADER_NAME: str = "x-guardaxis-encrypt"
     EXPORT_ENCRYPTION_SECRET: str = ""
+    SIEM_OUTBOX_ENCRYPTION_SECRET: str = ""
 
     # OpenBao Runtime Transit Custody (Q2.1.3.5)
     OPENBAO_ENABLED: bool = False
@@ -88,6 +96,7 @@ class Settings(BaseSettings):
     ANALYSIS_CACHE_TTL_SECONDS: int = Field(default=300, gt=0)
     ANALYSIS_CACHE_MAX_ENTRIES: int = Field(default=1000, gt=0)
     ALERT_STREAM_HEARTBEAT_SECONDS: float = Field(default=15.0, gt=0)
+    ALERT_QUEUE_MAX_SIZE: int = Field(default=10000, gt=0)
 
     # LLM & Circuit Breaker
     LLM_PROVIDER: str = "ollama"
@@ -134,8 +143,12 @@ class Settings(BaseSettings):
     SIEM_POLL_INTERVAL_SECONDS: float = Field(default=2.0, gt=0.0)
     SIEM_LEASE_SECONDS: int = Field(default=30, gt=0)
     SIEM_MAX_ATTEMPTS: int = Field(default=5, ge=1)
+    SIEM_MAX_BUFFER: int = Field(default=10000, gt=0)
+    SIEM_MAX_REPLAYS: int = Field(default=3, ge=0)
     SIEM_BACKOFF_BASE_SECONDS: float = Field(default=2.0, ge=0.0)
     SIEM_BACKOFF_MAX_SECONDS: float = Field(default=60.0, ge=0.0)
+    WAL_CAPACITY_WARN_PERCENT: int = Field(default=80, gt=0, lt=100)
+    WAL_CAPACITY_CRITICAL_PERCENT: int = Field(default=95, gt=0, lt=100)
 
     @property
     def is_local_env(self) -> bool:
@@ -175,6 +188,10 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "EXPORT_ENCRYPTION_SECRET must be a high-entropy secret (>= 32 characters) in non-local environments."
                 )
+            if len(self.SIEM_OUTBOX_ENCRYPTION_SECRET.strip()) < 32:
+                raise ValueError(
+                    "SIEM_OUTBOX_ENCRYPTION_SECRET must be a high-entropy secret (>= 32 characters) in non-local environments."
+                )
             if self.ENABLE_RESPONSE_ENCRYPTION and not self.ENCRYPTION_SECRET.strip():
                 raise ValueError("ENCRYPTION_SECRET must be set when response encryption is enabled.")
             if self.ENABLE_RESPONSE_ENCRYPTION and len(self.ENCRYPTION_SECRET.strip()) < 32:
@@ -194,6 +211,8 @@ class Settings(BaseSettings):
                 object.__setattr__(self, "ENCRYPTION_SECRET", secrets.token_urlsafe(32))
             if not self.EXPORT_ENCRYPTION_SECRET.strip():
                 object.__setattr__(self, "EXPORT_ENCRYPTION_SECRET", secrets.token_urlsafe(32))
+            if not self.SIEM_OUTBOX_ENCRYPTION_SECRET.strip():
+                object.__setattr__(self, "SIEM_OUTBOX_ENCRYPTION_SECRET", secrets.token_urlsafe(32))
         else:
             if self.ENABLE_RESPONSE_ENCRYPTION and not self.ENCRYPTION_SECRET.strip():
                 raise ValueError("ENCRYPTION_SECRET must be set when response encryption is enabled.")
@@ -202,6 +221,8 @@ class Settings(BaseSettings):
             raise ValueError("PASS_THRESHOLD cannot exceed ESCALATE_THRESHOLD.")
         if self.ESCALATE_THRESHOLD > self.BLOCK_THRESHOLD:
             raise ValueError("ESCALATE_THRESHOLD cannot exceed BLOCK_THRESHOLD.")
+        if self.WAL_CAPACITY_WARN_PERCENT >= self.WAL_CAPACITY_CRITICAL_PERCENT:
+            raise ValueError("WAL_CAPACITY_WARN_PERCENT must be below WAL_CAPACITY_CRITICAL_PERCENT.")
 
         if self.OPENBAO_ENABLED:
             base_url = self.OPENBAO_BASE_URL.strip()

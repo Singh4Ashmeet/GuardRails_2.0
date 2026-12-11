@@ -121,7 +121,7 @@ def test_e2e_fresh_pg16_migration_and_security_regression(monkeypatch: pytest.Mo
         engine = create_engine(db_dsn)
         try:
             with engine.connect() as conn:
-                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0016_q2_binding_provisioning"
+                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0017_phase2_failure_policy_store"
 
                 # Verify function signature, owner, prosecdef, search_path
                 fn = conn.execute(
@@ -322,7 +322,7 @@ def test_e2e_historical_upgrade_and_empty_downgrade_roundtrip(
 
             command.upgrade(cfg, "head")
             with engine.connect() as conn:
-                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0016_q2_binding_provisioning"
+                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0017_phase2_failure_policy_store"
                 if start_rev in {"0008_phase_q2_cp_audit", "0009_phase_q2_cp_authz"}:
                     row = conn.execute(text("SELECT audit_scope, chain_version, content_hash FROM audit_events WHERE id = 'ev_leg'")).one()
                     assert tuple(row) == ("tenant", 1, v1_hash)
@@ -331,7 +331,7 @@ def test_e2e_historical_upgrade_and_empty_downgrade_roundtrip(
             command.downgrade(cfg, "0008_phase_q2_cp_audit")
             command.upgrade(cfg, "head")
             with engine.connect() as conn:
-                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0016_q2_binding_provisioning"
+                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0017_phase2_failure_policy_store"
         finally:
             engine.dispose()
     finally:
@@ -376,7 +376,7 @@ def test_e2e_reconcile_from_stamped_0011_or_0012_and_nonempty_0011_downgrade(
             command.upgrade(cfg, "head")
             command.upgrade(cfg, "head")
             with engine.connect() as conn:
-                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0016_q2_binding_provisioning"
+                assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0017_phase2_failure_policy_store"
                 row = conn.execute(
                     text("SELECT nonce_hash, used_at IS NOT NULL FROM control_plane_authorizations WHERE id = 'auth_r1'")
                 ).one()
@@ -645,17 +645,23 @@ def test_e2e_broker_rls_and_effective_privileges_pg16(
                 )
             )
 
-        # Verify no inherited/transitive role memberships exist
+        # Verify only the two non-inheriting, SET-only migration-owner
+        # memberships exist; application/control-plane/broker roles remain
+        # unrelated and cannot administer memberships.
         with mig_eng.connect() as conn:
             memberships = conn.execute(
                 text(
-                    "SELECT r.rolname, m.rolname FROM pg_auth_members am "
+                    "SELECT r.rolname, m.rolname, am.inherit_option, am.set_option, am.admin_option "
+                    "FROM pg_auth_members am "
                     "JOIN pg_roles r ON r.oid = am.roleid "
                     "JOIN pg_roles m ON m.oid = am.member "
                     "WHERE r.rolname LIKE 'guardaxis%' OR m.rolname LIKE 'guardaxis%'"
                 )
             ).fetchall()
-            assert memberships == []
+            assert set(memberships) == {
+                ("guardaxis_audit_fn_owner", "guardaxis_migrator", False, True, False),
+                ("guardaxis_auth_fn_owner", "guardaxis_migrator", False, True, False),
+            }
         mig_eng.dispose()
 
         broker_eng = create_engine(_role_dsn(db_dsn, "guardaxis_auth_broker"))

@@ -138,7 +138,10 @@ def upgrade() -> None:
         WITH CHECK (true)
     """))
 
-    # 9. Update the audit function to use nonce_hash
+    # 9. Update the audit function to use nonce_hash.  Create it while
+    # temporarily SET ROLE'd to the dedicated NOLOGIN owner; the migrator's
+    # membership is SET-only, non-inheriting, and cannot administer roles.
+    conn.execute(text("SET LOCAL ROLE guardaxis_audit_fn_owner"))
     conn.execute(
         text(
             """
@@ -444,6 +447,7 @@ def upgrade() -> None:
     conn.execute(text("GRANT EXECUTE ON FUNCTION public.hash_api_key(text) TO guardaxis_audit_fn_owner"))
     conn.execute(text("GRANT EXECUTE ON FUNCTION public.hash_api_key(text) TO guardaxis_auth_broker"))
     conn.execute(text("ALTER FUNCTION public.hash_api_key(text) OWNER TO guardaxis_audit_fn_owner"))
+    conn.execute(text("RESET ROLE"))
 
 
 def downgrade() -> None:

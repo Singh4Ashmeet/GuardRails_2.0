@@ -48,7 +48,22 @@ def main() -> int:
                 conn.exec_driver_sql(f"ALTER ROLE {role} WITH LOGIN PASSWORD {literal}")
             else:
                 conn.execute(text(f"ALTER ROLE {role} WITH NOLOGIN"))
-        conn.execute(text("GRANT USAGE, CREATE ON SCHEMA public TO guardaxis_migrator"))
+        conn.execute(
+            text(
+                "GRANT USAGE, CREATE ON SCHEMA public "
+                "TO guardaxis_migrator, guardaxis_auth_fn_owner, guardaxis_audit_fn_owner"
+            )
+        )
+        # Migration-only ownership transfers in 0005/0011 require SET ROLE to
+        # the two NOLOGIN function-owner roles.  Keep the membership narrow:
+        # no inheritance and no membership-administration capability.
+        conn.execute(text("REVOKE guardaxis_auth_fn_owner, guardaxis_audit_fn_owner FROM guardaxis_migrator"))
+        conn.execute(
+            text(
+                "GRANT guardaxis_auth_fn_owner, guardaxis_audit_fn_owner "
+                "TO guardaxis_migrator WITH INHERIT FALSE, SET TRUE, ADMIN FALSE"
+            )
+        )
     admin.dispose()
 
     parsed = urlsplit(args.admin_dsn)

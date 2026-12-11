@@ -46,7 +46,12 @@ def _require_pg_dsns() -> tuple[str, str]:
 
 
 def _reset_and_seed_outbox_pg(mig_dsn: str, app_dsn: str) -> None:
-    sync_mig_dsn = mig_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
+    # The dedicated migration-admin identity owns migration-time function
+    # transfers to the NOLOGIN SECURITY DEFINER owner roles.  The runtime
+    # migrator remains least-privileged and is still the authoritative role
+    # DSN used by the surrounding live-test contract.
+    admin_dsn = os.environ.get("GUARDAXIS_TEST_PG_ADMIN_DSN", "").strip() or mig_dsn
+    sync_mig_dsn = admin_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
     sync_app_dsn = app_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
 
     cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
@@ -139,7 +144,8 @@ def test_siem_outbox_rls_atomicity_and_migration_roundtrip(monkeypatch):
     monkeypatch.setattr(settings, "MIGRATION_DATABASE_URL", mig_dsn)
     _reset_and_seed_outbox_pg(mig_dsn, app_dsn)
 
-    sync_mig_dsn = mig_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
+    admin_dsn = os.environ.get("GUARDAXIS_TEST_PG_ADMIN_DSN", "").strip() or mig_dsn
+    sync_mig_dsn = admin_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
     sync_app_dsn = app_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
     mig_engine = create_engine(sync_mig_dsn)
     app_engine = create_engine(sync_app_dsn)
@@ -227,6 +233,17 @@ def test_siem_outbox_rls_atomicity_and_migration_roundtrip(monkeypatch):
             assert dele.rowcount == 0
 
         # 4. Migration 0006 downgrade -> 0005 -> upgrade head round-trip
+            # Phase 2 durable policy state is independent disposable test data;
+            # clear it before this test's intentional migration downgrade.
+            with mig_engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "UPDATE failure_policy_state SET active_bundle_id = NULL, "
+                        "lkg_bundle_id = NULL, active_version = 0, lkg_version = 0, "
+                        "highest_accepted_version = 0"
+                    )
+                )
+                conn.execute(text("DELETE FROM failure_policy_bundles"))
         cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
         cfg.set_main_option("sqlalchemy.url", sync_mig_dsn)
         command.downgrade(cfg, "0005_phase1_3_postgres_rls")

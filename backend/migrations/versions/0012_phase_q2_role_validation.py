@@ -131,9 +131,24 @@ def _validate_role_memberships(conn, role_name: str) -> None:
         {"role_name": role_name},
     ).fetchall()
 
-    if granted_to_protected:
+    def is_allowed_migration_owner_membership(row, *, granted_role: str) -> bool:
+        return (
+            role_name == "guardaxis_migrator"
+            and granted_role in {"guardaxis_auth_fn_owner", "guardaxis_audit_fn_owner"}
+            and row.membership_path == f"guardaxis_migrator -> {granted_role}"
+            and row.inherit_option is False
+            and row.set_option is True
+            and row.admin_option is False
+        )
+
+    unauthorized_granted = [
+        row
+        for row in granted_to_protected
+        if not is_allowed_migration_owner_membership(row, granted_role=row.granted_role)
+    ]
+    if unauthorized_granted:
         details = []
-        for row in granted_to_protected:
+        for row in unauthorized_granted:
             flags = []
             if row.rolsuper:
                 flags.append("SUPERUSER")
@@ -198,11 +213,23 @@ def _validate_role_memberships(conn, role_name: str) -> None:
         {"role_name": role_name},
     ).fetchall()
 
-    if members_of_protected:
+    unauthorized_members = [
+        row
+        for row in members_of_protected
+        if not (
+            role_name in {"guardaxis_auth_fn_owner", "guardaxis_audit_fn_owner"}
+            and row.member_role == "guardaxis_migrator"
+            and row.membership_path == f"guardaxis_migrator -> {role_name}"
+            and row.inherit_option is False
+            and row.set_option is True
+            and row.admin_option is False
+        )
+    ]
+    if unauthorized_members:
         details = [
             f"{row.membership_path} "
             f"(inherit={row.inherit_option}, set={row.set_option}, admin={row.admin_option})"
-            for row in members_of_protected
+            for row in unauthorized_members
         ]
         raise RuntimeError(
             f"Role {role_name!r} has unauthorized member role(s): {'; '.join(details)}."

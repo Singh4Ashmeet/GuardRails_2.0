@@ -55,9 +55,11 @@ async def run_worker(
     once: bool = False,
     stop_event: asyncio.Event | None = None,
     session_factory=async_session_factory,
+    forwarder=None,
 ) -> dict[str, Any]:
     """Poll the PostgreSQL SIEM outbox until stopped or after one cycle if ``once=True``."""
     wid = worker_id or build_worker_id()
+    delivery_forwarder = forwarder or siem_forwarder
     interval = float(poll_interval_seconds or settings.SIEM_POLL_INTERVAL_SECONDS)
     shutdown_event = stop_event or asyncio.Event()
     total_stats = {"cycles": 0, "claimed": 0, "delivered": 0, "retried": 0, "dead_lettered": 0}
@@ -76,11 +78,15 @@ async def run_worker(
         ready = await check_worker_readiness(session_factory=session_factory)
         if ready:
             try:
-                stats = await siem_forwarder.process_outbox_cycle(
+                stats = await delivery_forwarder.process_outbox_cycle(
                     worker_id=wid,
                     session_factory=session_factory,
                     batch_size=batch_size,
                     lease_seconds=lease_seconds,
+                    deliver_fn=lambda event_id, payload: delivery_forwarder.deliver_payload(
+                        event_id=event_id,
+                        payload=payload,
+                    ),
                 )
                 total_stats["cycles"] += 1
                 for key in ("claimed", "delivered", "retried", "dead_lettered"):

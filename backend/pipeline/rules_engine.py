@@ -20,6 +20,23 @@ from backend.pipeline.signal_extractor import SignalResult
 
 logger = logging.getLogger(__name__)
 
+_MAX_RUNTIME_REGEX_LENGTH = 500
+_REDOS_NESTED_QUANTIFIER_RE = re.compile(
+    r"\((?:[^()\\]|\\.)*(?:[+*]|\{\d+,\s*\})(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,\s*\})"
+)
+_REDOS_REPEATED_ALT_RE = re.compile(
+    r"\((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*\)\s*(?:[+*]|\{\d+,\s*\})"
+)
+
+
+def _is_safe_runtime_regex(pattern: str) -> bool:
+    """Reject structurally pathological patterns before any regex engine runs."""
+    return (
+        len(pattern) <= _MAX_RUNTIME_REGEX_LENGTH
+        and not _REDOS_NESTED_QUANTIFIER_RE.search(pattern)
+        and not _REDOS_REPEATED_ALT_RE.search(pattern)
+    )
+
 CONFIG_DIR = Path(__file__).resolve().parent.parent.parent / "config"
 
 
@@ -139,6 +156,10 @@ class PolicyEngine:
         patterns = rule.compiled_patterns or rule.conditions
         for pattern in patterns:
             try:
+                raw_pattern = pattern.pattern if hasattr(pattern, "pattern") else pattern
+                if isinstance(raw_pattern, str) and not _is_safe_runtime_regex(raw_pattern):
+                    logger.warning("Rejected unsafe runtime regex in rule %s", rule.id)
+                    continue
                 if regex_lib is not None:
                     if isinstance(pattern, str):
                         matched = regex_lib.search(

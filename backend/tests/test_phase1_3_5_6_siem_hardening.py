@@ -10,12 +10,12 @@ import signal
 import socket
 import subprocess
 import sys
-import threading
 import time
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
+import httpx
 import pytest
 from alembic import command
 from alembic.config import Config
@@ -44,7 +44,8 @@ def _require_pg_dsns() -> tuple[str, str]:
 
 
 def _reset_pg_1356(mig_dsn: str, app_dsn: str) -> None:
-    sync_mig_dsn = mig_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
+    admin_dsn = os.environ.get("GUARDAXIS_TEST_PG_ADMIN_DSN", "").strip() or mig_dsn
+    sync_mig_dsn = admin_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
     sync_app_dsn = app_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
     cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
     cfg.set_main_option("sqlalchemy.url", sync_mig_dsn)
@@ -270,138 +271,159 @@ def test_siem_http_hec_and_udp_syslog_destinations(monkeypatch):
     received_http: list[dict] = []
     server_mode = {"status": 200, "delay": 0.0}
 
-    class _HecHandler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            length = int(self.headers.get("Content-Length", "0"))
-            raw_body = self.rfile.read(length).decode("utf-8")
-            if server_mode["delay"] > 0:
-                time.sleep(server_mode["delay"])
-            received_http.append(
-                {
-                    "path": self.path,
-                    "auth": self.headers.get("Authorization"),
-                    "idempotency_key": self.headers.get("X-Idempotency-Key"),
-                    "body": json.loads(raw_body),
-                }
-            )
-            self.send_response(server_mode["status"])
-            self.end_headers()
-            self.wfile.write(b'{"text":"Success","code":0}')
+    def _public_resolver(host, port, *, type, proto):
+        family = socket.AF_INET6 if host == "siem-v6.example" else socket.AF_INET
+        address = "2001:4860:4860::8888" if family == socket.AF_INET6 else "93.184.216.34"
+        sockaddr = (address, port, 0, 0) if family == socket.AF_INET6 else (address, port)
+        return [(family, type, proto, "", sockaddr)]
 
-        def log_message(self, format, *args):
-            return None
+    async def _mock_hec(request: httpx.Request) -> httpx.Response:
+        if server_mode["delay"] > 0:
+            raise httpx.ReadTimeout("test timeout")
+        received_http.append(
+            {
+                "path": request.url.path,
+                "auth": request.headers.get("Authorization"),
+                "idempotency_key": request.headers.get("X-Idempotency-Key"),
+                "body": json.loads((await request.aread()).decode("utf-8")),
+            }
+        )
+        return httpx.Response(server_mode["status"], json={"text": "Success"}, request=request)
 
-    http_server = ThreadingHTTPServer(("127.0.0.1", 0), _HecHandler)
-    http_port = http_server.server_address[1]
-    http_thread = threading.Thread(target=http_server.serve_forever, daemon=True)
-    http_thread.start()
-
-    udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    udp_sock.bind(("127.0.0.1", 0))
-    udp_sock.settimeout(2.0)
-    udp_port = udp_sock.getsockname()[1]
+    def _mock_transport_factory(_pinned_address: str) -> httpx.AsyncBaseTransport:
+        return httpx.MockTransport(_mock_hec)
 
     secret_token = "hec-super-secret-value"
     monkeypatch.setattr(settings, "SIEM_SPLUNK_HEC_TOKEN", secret_token)
 
-    try:
-        forwarder = SIEMForwarder()
-        forwarder.enabled = True
-        forwarder.splunk_hec_endpoint = f"http://127.0.0.1:{http_port}/services/collector"
-        forwarder.api_token = secret_token
-        forwarder.syslog_host = None
+    forwarder = SIEMForwarder(
+        resolver=_public_resolver,
+        http_transport_factory=_mock_transport_factory,
+    )
+    forwarder.enabled = True
+    forwarder.splunk_hec_endpoint = "https://siem.example/services/collector"
+    forwarder.api_token = secret_token
+    forwarder.syslog_host = None
 
-        # 1. HTTP 200 success + headers + body
-        meta = asyncio.run(
-            forwarder.deliver_payload(
-                event_id="evt_http_200",
-                payload={"event_type": "alert_escalated", "risk_score": 85},
-            )
+    # 1. HTTP 200 success + headers + body
+    meta = asyncio.run(
+        forwarder.deliver_payload(
+            event_id="evt_http_200",
+            payload={"event_type": "alert_escalated", "risk_score": 85},
         )
-        assert meta["destinations"] == ["splunk_hec"]
-        assert received_http[-1]["auth"] == f"Splunk {secret_token}"
-        assert received_http[-1]["idempotency_key"] == "evt_http_200"
-        assert received_http[-1]["body"]["event_id"] == "evt_http_200"
+    )
+    assert meta["destinations"] == ["splunk_hec"]
+    assert received_http[-1]["auth"] == f"Splunk {secret_token}"
+    assert received_http[-1]["idempotency_key"] == "evt_http_200"
+    assert received_http[-1]["body"]["event_id"] == "evt_http_200"
 
-        # 2. HTTP 4xx and 5xx fail and never leak secret token
-        for code in (400, 500):
-            server_mode["status"] = code
-            with pytest.raises(RuntimeError) as exc_info:
-                asyncio.run(
-                    forwarder.deliver_payload(
-                        event_id=f"evt_http_{code}",
-                        payload={"event_type": "alert_escalated"},
-                    )
-                )
-            assert secret_token not in str(exc_info.value)
-
-        # 3. HTTP timeout
-        server_mode["status"] = 200
-        server_mode["delay"] = 2.4
-        with pytest.raises(RuntimeError):
+    # 2. HTTP 4xx and 5xx fail and never leak secret token
+    for code in (400, 500):
+        server_mode["status"] = code
+        with pytest.raises(RuntimeError) as exc_info:
             asyncio.run(
                 forwarder.deliver_payload(
-                    event_id="evt_http_timeout",
+                    event_id=f"evt_http_{code}",
                     payload={"event_type": "alert_escalated"},
                 )
             )
-        server_mode["delay"] = 0.0
+        assert secret_token not in str(exc_info.value)
 
-        # 4. Closed-port HTTP connection error
-        forwarder.splunk_hec_endpoint = "http://127.0.0.1:1/services/collector"
-        with pytest.raises(RuntimeError):
-            asyncio.run(
-                forwarder.deliver_payload(
-                    event_id="evt_http_conn_err",
-                    payload={"event_type": "alert_escalated"},
-                )
-            )
-
-        # 5. UDP syslog transmission (best-effort, no remote ack)
-        forwarder.splunk_hec_endpoint = None
-        forwarder.syslog_host = "127.0.0.1"
-        forwarder.syslog_port = udp_port
-        udp_meta = asyncio.run(
+    # 3. HTTP timeout
+    server_mode["status"] = 200
+    server_mode["delay"] = 2.4
+    with pytest.raises(RuntimeError):
+        asyncio.run(
             forwarder.deliver_payload(
-                event_id="evt_udp_1",
-                payload={"event_type": "conversation_blocked", "risk_score": 95},
+                event_id="evt_http_timeout",
+                payload={"event_type": "alert_escalated"},
             )
         )
-        assert udp_meta["destinations"] == ["syslog_udp"]
-        datagram, _ = udp_sock.recvfrom(4096)
-        assert json.loads(datagram.decode("utf-8"))["event_id"] == "evt_udp_1"
+    server_mode["delay"] = 0.0
 
-        # 6. UDP local socket error triggers RuntimeError (only intercept SOCK_DGRAM)
-        real_socket = socket.socket
-
-        class _BrokenSock:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def sendto(self, *args):
-                raise OSError("local udp send failed")
-
-        def _fake_dgram_socket(*args, **kwargs):
-            sock_type = kwargs.get("type", args[1] if len(args) > 1 else socket.SOCK_STREAM)
-            if sock_type == socket.SOCK_DGRAM and "fileno" not in kwargs:
-                return _BrokenSock()
-            return real_socket(*args, **kwargs)
-
-        monkeypatch.setattr("backend.services.siem_forwarder.socket.socket", _fake_dgram_socket)
-        with pytest.raises(RuntimeError, match="local udp send failed"):
-            asyncio.run(
-                forwarder.deliver_payload(
-                    event_id="evt_udp_err",
-                    payload={"event_type": "conversation_blocked"},
-                )
+    # 4. HTTP connection error
+    forwarder._http_transport_factory = lambda _address: httpx.MockTransport(
+        lambda request: (_ for _ in ()).throw(httpx.ConnectError("connection failed", request=request))
+    )
+    with pytest.raises(RuntimeError):
+        asyncio.run(
+            forwarder.deliver_payload(
+                event_id="evt_http_conn_err",
+                payload={"event_type": "alert_escalated"},
             )
-    finally:
-        http_server.shutdown()
-        http_server.server_close()
-        udp_sock.close()
+        )
+
+    # 5. UDP syslog transmission uses the validated concrete address.
+    forwarder.splunk_hec_endpoint = None
+    forwarder.syslog_host = "siem-v6.example"
+    forwarder.syslog_port = 514
+    sent_datagrams: list[tuple[bytes, tuple]] = []
+    real_socket = socket.socket
+
+    class _RecordingSock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def sendto(self, data, destination):
+            sent_datagrams.append((data, destination))
+
+    def _recording_dgram_socket(*args, **kwargs):
+        sock_type = kwargs.get("type", args[1] if len(args) > 1 else socket.SOCK_STREAM)
+        if sock_type == socket.SOCK_DGRAM:
+            return _RecordingSock()
+        return real_socket(*args, **kwargs)
+
+    import backend.services.siem_forwarder as siem_forwarder_module
+
+    socket_facade = SimpleNamespace(
+        AF_INET=socket.AF_INET,
+        AF_INET6=socket.AF_INET6,
+        SOCK_DGRAM=socket.SOCK_DGRAM,
+        SOCK_STREAM=socket.SOCK_STREAM,
+        IPPROTO_TCP=socket.IPPROTO_TCP,
+        IPPROTO_UDP=socket.IPPROTO_UDP,
+        socket=_recording_dgram_socket,
+    )
+    monkeypatch.setattr(siem_forwarder_module, "socket", socket_facade)
+    udp_meta = asyncio.run(
+        forwarder.deliver_payload(
+            event_id="evt_udp_1",
+            payload={"event_type": "conversation_blocked", "risk_score": 95},
+        )
+    )
+    assert udp_meta["destinations"] == ["syslog_udp"]
+    assert json.loads(sent_datagrams[-1][0].decode("utf-8"))["event_id"] == "evt_udp_1"
+    assert sent_datagrams[-1][1] == ("2001:4860:4860::8888", 514, 0, 0)
+
+    # 6. UDP local socket error triggers RuntimeError.
+
+    class _BrokenSock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def sendto(self, *args):
+            raise OSError("local udp send failed")
+
+    def _fake_dgram_socket(*args, **kwargs):
+        sock_type = kwargs.get("type", args[1] if len(args) > 1 else socket.SOCK_STREAM)
+        if sock_type == socket.SOCK_DGRAM and "fileno" not in kwargs:
+            return _BrokenSock()
+        return real_socket(*args, **kwargs)
+
+    socket_facade.socket = _fake_dgram_socket
+    with pytest.raises(RuntimeError, match="local udp send failed"):
+        asyncio.run(
+            forwarder.deliver_payload(
+                event_id="evt_udp_err",
+                payload={"event_type": "conversation_blocked"},
+            )
+        )
 
 
 def test_siem_worker_subprocess_lifecycle_and_db_recovery(tmp_path, monkeypatch):
@@ -422,23 +444,41 @@ def test_siem_worker_subprocess_lifecycle_and_db_recovery(tmp_path, monkeypatch)
     env["DATABASE_URL"] = app_dsn
     env["MIGRATION_DATABASE_URL"] = mig_dsn
     env["SIEM_ENABLED"] = "true"
-    env["SIEM_SYSLOG_HOST"] = "127.0.0.1"
-    env["SIEM_SYSLOG_PORT"] = str(udp_port)
+    env["GUARDAXIS_TEST_SIEM_UDP_PORT"] = str(udp_port)
+    env["SIEM_SYSLOG_HOST"] = ""
     env["SIEM_POLL_INTERVAL_SECONDS"] = "0.2"
     env["REDIS_DSN"] = ""
 
     worker_log_path = tmp_path / "siem_worker.log"
     worker_log_handle = worker_log_path.open("w+", encoding="utf-8")
 
+    controlled_worker = """
+import asyncio
+import os
+import socket
+
+from backend.services.siem_forwarder import SIEMForwarder
+from backend.workers.siem_outbox_worker import run_worker
+
+
+class ControlledForwarder(SIEMForwarder):
+    async def deliver_payload(self, *, event_id, payload):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.sendto(
+                (event_id + ":" + str(payload.get("event_type", ""))).encode("utf-8"),
+                ("127.0.0.1", int(os.environ["GUARDAXIS_TEST_SIEM_UDP_PORT"])),
+            )
+        return {"destinations": ["controlled_test_transport"], "event_id": event_id}
+
+
+asyncio.run(run_worker(poll_interval_seconds=0.2, batch_size=10, forwarder=ControlledForwarder()))
+"""
+
     proc = subprocess.Popen(
         [
             sys.executable,
-            "-m",
-            "backend.workers.siem_outbox_worker",
-            "--poll-interval",
-            "0.2",
-            "--batch-size",
-            "10",
+            "-c",
+            controlled_worker,
         ],
         cwd=str(Path(__file__).resolve().parents[2]),
         env=env,
@@ -463,7 +503,7 @@ def test_siem_worker_subprocess_lifecycle_and_db_recovery(tmp_path, monkeypatch)
                 )
 
             datagram, _ = udp_sock.recvfrom(4096)
-            assert json.loads(datagram.decode("utf-8"))["event_id"] == "evt_subproc_1"
+            assert datagram.decode("utf-8") == "evt_subproc_1:conversation_blocked"
 
             deadline = time.monotonic() + 10.0
             last_status = None

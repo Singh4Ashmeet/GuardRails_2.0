@@ -11,13 +11,14 @@ import re
 import shlex
 import time
 import uuid
+import base64
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
@@ -42,6 +43,15 @@ from backend.routers.control_plane import router as control_plane_router
 from backend.routers.conversation import router as conversation_router
 from backend.services.metric_collector import metric_collector
 from backend.services.redis_manager import redis_manager
+from backend.services.failure_policy_registry import DurableFailurePolicyRegistry, FailurePolicyRegistry
+from backend.services.readiness import (
+    DependencyHealthManager,
+    DependencySpec,
+    check_openbao,
+    check_postgresql_wal,
+    check_sqlalchemy,
+    public_report,
+)
 from config.settings import settings
 
 logging.basicConfig(
@@ -52,6 +62,76 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 alert_queue: asyncio.Queue = shared_alert_queue
+readiness_manager = DependencyHealthManager(
+    timeout_seconds=settings.HEALTH_CHECK_TIMEOUT_SECONDS,
+    max_age_seconds=settings.HEALTH_CACHE_MAX_AGE_SECONDS,
+    refresh_interval_seconds=settings.HEALTH_REFRESH_INTERVAL_SECONDS,
+    local_environment=settings.is_local_env,
+)
+
+
+def _policy_trust_configuration() -> tuple[dict[str, bytes], set[str]]:
+    trusted: dict[str, bytes] = {}
+    for entry in settings.FAILURE_POLICY_TRUSTED_KEYS.split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        key_id, separator, encoded = item.partition("=")
+        if not separator or not key_id.strip() or not encoded.strip():
+            raise RuntimeError("Invalid failure-policy trusted-key configuration.")
+        try:
+            decoded = base64.urlsafe_b64decode(encoded.strip() + "=" * (-len(encoded.strip()) % 4))
+        except Exception as exc:
+            raise RuntimeError("Invalid failure-policy trusted-key configuration.") from exc
+        if len(decoded) != 32:
+            raise RuntimeError("Invalid failure-policy trusted-key configuration.")
+        trusted[key_id.strip()] = decoded
+    revoked = {item.strip() for item in settings.FAILURE_POLICY_REVOKED_KEYS.split(",") if item.strip()}
+    return trusted, revoked
+
+
+def _dependency_specs() -> tuple[DependencySpec, ...]:
+    specs = [
+        DependencySpec("postgresql", "postgresql", True, lambda: check_sqlalchemy(async_session_factory)),
+        DependencySpec("postgresql_wal", "postgresql", True, lambda: check_postgresql_wal(async_session_factory)),
+    ]
+    if settings.REDIS_DSN.strip():
+        specs.append(DependencySpec("redis", "redis_session_store", not settings.is_local_env, redis_manager.health_check))
+    if settings.OPENBAO_ENABLED:
+        specs.append(
+            DependencySpec(
+                "openbao",
+                "openbao_transit",
+                True,
+                lambda: check_openbao(settings.OPENBAO_BASE_URL, settings.OPENBAO_CA_CERT_PATH),
+            )
+        )
+    return tuple(specs)
+
+
+async def initialize_readiness() -> None:
+    """Recover policy state and perform the first real dependency checks."""
+    trusted, revoked = _policy_trust_configuration()
+    policy_registry = None
+    policy_state = "unavailable"
+    if trusted and make_url(settings.DATABASE_URL).drivername.startswith("postgresql"):
+        policy_registry = DurableFailurePolicyRegistry(
+            async_session_factory,
+            trusted,
+            revoked_keys=revoked,
+            read_only=True,
+            audit_events=False,
+        )
+        recovery = await policy_registry.recover()
+        policy_state = "recovered" if recovery.recovered else "baseline"
+    elif settings.is_local_env and not trusted:
+        policy_registry = FailurePolicyRegistry({}, revoked_keys=revoked)
+        policy_state = "baseline_local"
+    readiness_manager.configure_policy(policy_registry, state=policy_state)
+    redis_manager.configure_failure_policy(policy_registry)
+    siem_forwarder.configure_failure_policy(policy_registry)
+    await readiness_manager.refresh(_dependency_specs(), force=True)
+    readiness_manager.mark_startup_complete()
 
 
 def _ensure_metrics_shape(payload: dict[str, object]) -> dict[str, object]:
@@ -288,9 +368,11 @@ async def lifespan(app: FastAPI):
         sqlite_lock = _acquire_sqlite_process_lock(db_url)
     log_event(logger, logging.INFO, "app_starting", version=settings.APP_VERSION)
     try:
+        startup_ok = True
         await init_db()
         log_event(logger, logging.INFO, "database_initialized")
     except Exception as exc:
+        startup_ok = False
         runtime_metrics.increment("db_failures")
         log_event(
             logger,
@@ -298,11 +380,26 @@ async def lifespan(app: FastAPI):
             "database_initialization_failed",
             error=type(exc).__name__,
         )
-    if db_url.drivername.startswith("postgresql") and not settings.is_local_env:
-        await verify_postgres_rls_invariants(async_session_factory)
+    if startup_ok:
+        try:
+            if db_url.drivername.startswith("postgresql") and not settings.is_local_env:
+                await verify_postgres_rls_invariants(async_session_factory)
+            await initialize_readiness()
+        except Exception as exc:
+            startup_ok = False
+            runtime_metrics.increment("readiness_startup_failures")
+            log_event(
+                logger,
+                logging.ERROR,
+                "readiness_initialization_failed",
+                error=type(exc).__name__,
+            )
+    if not startup_ok:
+        readiness_manager.configure_policy(None, state="unavailable")
     try:
         yield
     finally:
+        readiness_manager.begin_shutdown()
         await LLMClassifier().close()
         _release_sqlite_process_lock(sqlite_lock)
         log_event(logger, logging.INFO, "app_shutting_down")
@@ -394,10 +491,24 @@ async def health_check():
     }
 
 
+@app.get("/health/ready")
+async def readiness_check():
+    """Policy-aware readiness; safe details only and no credentials/topology."""
+    await readiness_manager.refresh(_dependency_specs())
+    report = readiness_manager.report()
+    payload = public_report(report)
+    return JSONResponse(status_code=200 if report.ready else 503, content=payload)
+
+
 @app.get("/api/health")
 async def api_health_check():
     """Public health check endpoint under the /api namespace."""
     return await health_check()
+
+
+@app.get("/api/health/ready")
+async def api_readiness_check():
+    return await readiness_check()
 
 
 @app.get("/metrics")

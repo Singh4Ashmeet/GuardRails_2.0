@@ -85,8 +85,15 @@ async def _enforce_operator_rate_limit(identity: RoleContext, action: str, *, wr
         if write
         else settings.ANALYST_READ_RATE_LIMIT_PER_MINUTE
     )
-    allowed = await redis_manager.rate_limit(identity.analyst_id, action, limit)
-    if not allowed:
+    decision = await redis_manager.rate_limit_decision(
+        identifier=f"tenant:{identity.tenant_id}:analyst:{identity.analyst_id}",
+        action=action,
+        max_per_minute=limit,
+        window_seconds=60,
+    )
+    if decision.reason in {"redis_unavailable", "policy_unavailable"}:
+        raise HTTPException(status_code=503, detail="Rate-limit dependency unavailable.")
+    if not decision.allowed:
         raise HTTPException(status_code=429, detail="Operator rate limit exceeded.")
 
 

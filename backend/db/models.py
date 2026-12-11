@@ -16,6 +16,7 @@ from sqlalchemy import (
     Index,
     Integer,
     JSON,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -343,6 +344,72 @@ class AuditEvent(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow)
 
 
+class FailurePolicyBundle(Base):
+    """Durable signed Failure Policy artifacts and verification metadata."""
+
+    __tablename__ = "failure_policy_bundles"
+    __table_args__ = (
+        CheckConstraint(
+            "verification_status IN ('verified', 'activated', 'superseded', 'rejected')",
+            name="ck_failure_policy_bundles_status",
+        ),
+        CheckConstraint(
+            "failure_policy_version IS NULL OR failure_policy_version >= 1",
+            name="ck_failure_policy_bundles_version",
+        ),
+        CheckConstraint(
+            "length(bundle_digest) = 64",
+            name="ck_failure_policy_bundles_digest",
+        ),
+        Index("ix_failure_policy_bundles_version", "failure_policy_version"),
+        Index("ix_failure_policy_bundles_status", "verification_status"),
+    )
+
+    bundle_id = Column(String(128), primary_key=True)
+    bundle_bytes = Column(LargeBinary, nullable=False)
+    bundle_digest = Column(String(64), nullable=False)
+    failure_policy_version = Column(Integer, nullable=True)
+    key_id = Column(String(128), nullable=True)
+    expires_at = Column(String(64), nullable=True)
+    verification_status = Column(String(16), nullable=False, default="rejected")
+    verification_reason = Column(String(128), nullable=True)
+    received_at = Column(DateTime(timezone=True), nullable=False, default=utcnow)
+    verified_at = Column(DateTime(timezone=True), nullable=True)
+    activated_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class FailurePolicyState(Base):
+    """Singleton durable active/LKG pointers serialized with row locking."""
+
+    __tablename__ = "failure_policy_state"
+    __table_args__ = (
+        CheckConstraint("active_version >= 0", name="ck_failure_policy_state_active_version"),
+        CheckConstraint("lkg_version >= 0", name="ck_failure_policy_state_lkg_version"),
+        CheckConstraint(
+            "highest_accepted_version >= active_version",
+            name="ck_failure_policy_state_highest_version",
+        ),
+        ForeignKeyConstraint(
+            ["active_bundle_id"],
+            ["failure_policy_bundles.bundle_id"],
+            name="fk_failure_policy_state_active",
+        ),
+        ForeignKeyConstraint(
+            ["lkg_bundle_id"],
+            ["failure_policy_bundles.bundle_id"],
+            name="fk_failure_policy_state_lkg",
+        ),
+    )
+
+    state_key = Column(String(32), primary_key=True)
+    active_bundle_id = Column(String(128), nullable=True)
+    lkg_bundle_id = Column(String(128), nullable=True)
+    active_version = Column(Integer, nullable=False, default=0)
+    lkg_version = Column(Integer, nullable=False, default=0)
+    highest_accepted_version = Column(Integer, nullable=False, default=0)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow)
+
+
 class SIEMOutbox(Base):
     __tablename__ = "siem_outbox"
     __table_args__ = (
@@ -372,6 +439,8 @@ class SIEMOutbox(Base):
     application_id = Column(String(64), nullable=True, index=True)
     event_type = Column(String(64), nullable=False, index=True)
     conversation_id = Column(String(64), nullable=True, index=True)
+    # Versioned AES-256-GCM envelope.  The JSON type preserves the envelope
+    # metadata while keeping the event body out of plaintext PostgreSQL rows.
     payload = Column(JSON, nullable=False)
     status = Column(String(32), nullable=False, default="pending", index=True)
     attempt_count = Column(Integer, nullable=False, default=0)

@@ -52,7 +52,8 @@ def _require_pg_dsns() -> tuple[str, str]:
 
 
 def _reset_and_seed_pg(mig_dsn: str, app_dsn: str) -> None:
-    sync_mig_dsn = mig_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
+    admin_dsn = os.environ.get("GUARDAXIS_TEST_PG_ADMIN_DSN", "").strip() or mig_dsn
+    sync_mig_dsn = admin_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
     sync_app_dsn = app_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
 
     cfg = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
