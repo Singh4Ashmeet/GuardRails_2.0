@@ -140,3 +140,21 @@ async def test_wal_warning_is_degraded_but_wal_critical_is_not_ready():
 
     await manager.refresh((DependencySpec("postgresql_wal", "postgresql", True, critical),), force=True)
     assert manager.report().ready is False
+
+
+@pytest.mark.asyncio
+async def test_initialize_readiness_configures_siem_forwarder(monkeypatch):
+    import backend.main as main_mod
+    from backend.services.siem_forwarder import siem_forwarder
+
+    configured: list[object | None] = []
+    monkeypatch.setattr(main_mod, "_policy_trust_configuration", lambda: ({}, set()))
+    monkeypatch.setattr(main_mod.settings, "ENVIRONMENT", "test")
+    monkeypatch.setattr(main_mod, "_dependency_specs", lambda: ())
+    monkeypatch.setattr(main_mod.redis_manager, "configure_failure_policy", lambda reg: None)
+    monkeypatch.setattr(siem_forwarder, "configure_failure_policy", lambda reg: configured.append(reg))
+
+    await main_mod.initialize_readiness()
+    assert len(configured) == 1
+    assert isinstance(configured[0], FailurePolicyRegistry)
+    assert main_mod.siem_forwarder is siem_forwarder

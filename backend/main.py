@@ -43,6 +43,7 @@ from backend.routers.control_plane import router as control_plane_router
 from backend.routers.conversation import router as conversation_router
 from backend.services.metric_collector import metric_collector
 from backend.services.redis_manager import redis_manager
+from backend.services.siem_forwarder import siem_forwarder
 from backend.services.failure_policy_registry import DurableFailurePolicyRegistry, FailurePolicyRegistry
 from backend.services.readiness import (
     DependencyHealthManager,
