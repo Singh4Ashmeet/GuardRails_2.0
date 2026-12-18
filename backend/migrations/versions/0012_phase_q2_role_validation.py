@@ -27,6 +27,7 @@ PROTECTED_ROLES: tuple[tuple[str, bool], ...] = (
     ("guardaxis_migrator", True),
     ("guardaxis_app", True),
     ("guardaxis_auth_fn_owner", False),
+    ("guardaxis_audit_fn_owner", False),
     ("guardaxis_control_plane", True),
     ("guardaxis_auth_broker", True),
 )
@@ -201,6 +202,9 @@ def _validate_role_memberships(conn, role_name: str) -> None:
             )
             SELECT
                 m.rolname AS member_role,
+                m.rolsuper AS member_rolsuper,
+                m.rolcreaterole AS member_rolcreaterole,
+                mc.depth,
                 mc.inherit_option,
                 mc.set_option,
                 mc.admin_option,
@@ -213,17 +217,41 @@ def _validate_role_memberships(conn, role_name: str) -> None:
         {"role_name": role_name},
     ).fetchall()
 
-    unauthorized_members = [
-        row
-        for row in members_of_protected
-        if not (
+    def _is_allowed_member(row) -> bool:
+        if (
             role_name in {"guardaxis_auth_fn_owner", "guardaxis_audit_fn_owner"}
             and row.member_role == "guardaxis_migrator"
             and row.membership_path == f"guardaxis_migrator -> {role_name}"
             and row.inherit_option is False
             and row.set_option is True
             and row.admin_option is False
+        ):
+            return True
+        # PostgreSQL 16+ non-superuser CREATEROLE bootstrap roles (e.g., Supabase
+        # `postgres`) automatically receive ADMIN-only (no INHERIT, no SET)
+        # membership on roles they create, which also appears at depth 2 via
+        # guardaxis_migrator -> fn_owner without granting SET or INHERIT.
+        is_createrole_admin_only = bool(
+            row.member_rolsuper is False
+            and row.member_rolcreaterole is True
+            and row.inherit_option is False
+            and row.set_option is False
+            and row.admin_option is True
         )
+        if not is_createrole_admin_only:
+            return False
+        if row.depth == 1:
+            return True
+        return bool(
+            row.depth == 2
+            and role_name in {"guardaxis_auth_fn_owner", "guardaxis_audit_fn_owner"}
+            and row.membership_path == f"{row.member_role} -> guardaxis_migrator -> {role_name}"
+        )
+
+    unauthorized_members = [
+        row
+        for row in members_of_protected
+        if not _is_allowed_member(row)
     ]
     if unauthorized_members:
         details = [
@@ -241,6 +269,7 @@ def _validate_database_ownership(conn) -> None:
     non_owner_roles = (
         "guardaxis_app",
         "guardaxis_auth_fn_owner",
+        "guardaxis_audit_fn_owner",
         "guardaxis_control_plane",
         "guardaxis_auth_broker",
     )
@@ -253,6 +282,7 @@ def _validate_database_ownership(conn) -> None:
             WHERE r.rolname IN (
                 'guardaxis_app',
                 'guardaxis_auth_fn_owner',
+                'guardaxis_audit_fn_owner',
                 'guardaxis_control_plane',
                 'guardaxis_auth_broker'
             )

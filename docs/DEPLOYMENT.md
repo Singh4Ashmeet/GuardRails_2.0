@@ -55,10 +55,72 @@ npm run preview
 
 ## Migrations
 
-The app can create/update the MVP schema on startup. For stricter pilot deployments, apply the Day 3 Alembic migration:
+The app can create/update the MVP schema on startup in local development. For production and Supabase PostgreSQL 16+ deployments, apply the Alembic migration chain using the dedicated `guardaxis_migrator` role:
 
 ```bash
 alembic upgrade head
+```
+
+### PostgreSQL / Supabase Role Model
+
+GuardAxis separates database duties across six least-privilege roles (all `NOSUPERUSER`, `NOCREATEDB`, `NOCREATEROLE`, `NOBYPASSRLS`, `NOREPLICATION`):
+
+| Role | Login | Purpose |
+| --- | --- | --- |
+| `guardaxis_migrator` | `LOGIN` | Owns migration-managed tables and executes Alembic (`MIGRATION_DATABASE_URL`) |
+| `guardaxis_app` | `LOGIN` | Runtime application queries under `ENABLE + FORCE ROW LEVEL SECURITY` (`DATABASE_URL`) |
+| `guardaxis_control_plane` | `LOGIN` | Control-plane cluster/binding/audit operations |
+| `guardaxis_auth_broker` | `LOGIN` | Isolated authorization broker (`GUARDAXIS_AUTH_BROKER_DATABASE_URL`) |
+| `guardaxis_auth_fn_owner` | `NOLOGIN` | Owns `SECURITY DEFINER` pre-auth lookup functions (`fn_resolve_*`) |
+| `guardaxis_audit_fn_owner` | `NOLOGIN` | Owns `SECURITY DEFINER` control-plane audit functions (`fn_append_control_plane_audit_event`, `fn_canonical_jsonb`) |
+
+**Role membership graph:**
+- `guardaxis_migrator -> guardaxis_auth_fn_owner` (`INHERIT FALSE, SET TRUE, ADMIN FALSE`)
+- `guardaxis_migrator -> guardaxis_audit_fn_owner` (`INHERIT FALSE, SET TRUE, ADMIN FALSE`)
+- No runtime role (`guardaxis_app`, `guardaxis_control_plane`, `guardaxis_auth_broker`) is a member of `guardaxis_migrator` or any function-owner role.
+- On Supabase PostgreSQL 16+, the bootstrap `postgres` role (`NOSUPERUSER, CREATEROLE`) retains PostgreSQL-automatic `ADMIN`-only (`inherit=false, set=false, admin=true`) creator membership on roles it creates; migration `0012_phase_q2_role_validation` permits that `ADMIN`-only creator entry while rejecting any `INHERIT` or `SET` grant.
+
+### Supabase Bootstrap & Migration Procedure
+
+On Supabase, `postgres` is not a superuser and `guardaxis_migrator` intentionally lacks `CREATEROLE`. Before running Alembic on a fresh Supabase database:
+
+1. Connect once as the Supabase `postgres` admin role and run `scripts/bootstrap_pg_roles.sql`.
+2. Set unique, high-entropy passwords on the four `LOGIN` roles (`guardaxis_migrator`, `guardaxis_app`, `guardaxis_control_plane`, `guardaxis_auth_broker`).
+3. Run Alembic using `MIGRATION_DATABASE_URL` configured for `guardaxis_migrator` (never `guardaxis_app`, and never `postgres` after bootstrap because `SET LOCAL ROLE` in `0005`–`0013` requires `guardaxis_migrator`'s `SET`-only membership):
+
+```bash
+MIGRATION_DATABASE_URL="postgresql+psycopg://<migrator_user>:<password>@<host>:5432/<db>?sslmode=require" alembic upgrade head
+```
+
+4. Configure the runtime service with `DATABASE_URL` using `guardaxis_app` (`postgresql+asyncpg://...`), never `guardaxis_migrator` or `postgres`.
+
+### Supabase Limitations
+
+- **No superuser / `pg_ls_waldir()`:** Managed Supabase `postgres` is `NOSUPERUSER`, and `guardaxis_app` cannot call superuser-only catalog functions such as `pg_catalog.pg_ls_waldir()` unless explicitly granted by the provider.
+- **PostgreSQL 16+ `pg_auth_members`:** Migration `0012` queries `inherit_option` and `set_option` in `pg_catalog.pg_auth_members`, requiring PostgreSQL 16+.
+- **Direct connection for migrations:** Run Alembic against the direct (session-mode) PostgreSQL endpoint rather than a transaction-mode connection pooler so `SET LOCAL ROLE` and transactional DDL behave deterministically.
+
+### Post-Migration Verification Queries
+
+```sql
+SELECT rolname, rolsuper, rolcanlogin, rolcreaterole, rolcreatedb, rolbypassrls
+FROM pg_catalog.pg_roles
+WHERE rolname LIKE 'guardaxis_%'
+ORDER BY rolname;
+
+SELECT r.rolname AS role, m.rolname AS member, am.inherit_option, am.set_option, am.admin_option
+FROM pg_catalog.pg_auth_members am
+JOIN pg_catalog.pg_roles r ON r.oid = am.roleid
+JOIN pg_catalog.pg_roles m ON m.oid = am.member
+WHERE r.rolname LIKE 'guardaxis_%' OR m.rolname LIKE 'guardaxis_%'
+ORDER BY r.rolname, m.rolname;
+
+SELECT p.proname, r.rolname AS owner
+FROM pg_catalog.pg_proc p
+JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+JOIN pg_catalog.pg_roles r ON r.oid = p.proowner
+WHERE n.nspname = 'public' AND p.proname LIKE 'fn_%'
+ORDER BY p.proname;
 ```
 
 The current migration head is `0017_phase2_failure_policy_store`. Release validation must run a fresh PostgreSQL 16 upgrade, a second idempotent upgrade, a downgrade to `0016_q2_binding_provisioning`, and a re-upgrade to `0017`. Existing active bindings are marked legacy-unverified by migration `0016_q2_binding_provisioning` and require authoritative OpenBao verification before runtime resolution. The durable Failure Policy store refuses downgrade while policy records exist.
