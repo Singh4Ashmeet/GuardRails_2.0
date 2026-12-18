@@ -95,7 +95,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install asyncpg==0.30.0 psycopg2-binary==2.9.10
+          pip install asyncpg==0.30.0 psycopg2-binary==2.9.10 "psycopg[binary]==3.3.10"
 
       - name: Generate isolated OpenBao TLS certificates
         run: python infra/openbao/generate_local_tls.py
@@ -207,7 +207,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
-          pip install asyncpg==0.30.0 psycopg2-binary==2.9.10
+          pip install asyncpg==0.30.0 psycopg2-binary==2.9.10 "psycopg[binary]==3.3.10"
 
       - name: Verify single Alembic head
         run: |
