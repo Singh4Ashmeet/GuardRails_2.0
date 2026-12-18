@@ -219,7 +219,7 @@ jobs:
           assert out[0].startswith("0017_phase2_failure_policy_store"), f"Unexpected head: {out[0]}"
           EOF
 
-      - name: Provision protected roles and upgrade fresh PG16 DB to head as migrator
+      - name: Provision protected PostgreSQL roles
         env:
           GUARDAXIS_ADMIN_DSN: postgresql://postgres:guardaxis_ci_${{ github.run_id }}@127.0.0.1:5432/guardaxis_mig_check
         run: |
@@ -228,6 +228,9 @@ jobs:
             --database guardaxis_mig_check \
             --env-file "${{ runner.temp }}/migration-pg.env"
           cat "${{ runner.temp }}/migration-pg.env" >> "$GITHUB_ENV"
+
+      - name: Upgrade fresh PG16 DB to head as dedicated migrator
+        run: |
           MIGRATOR_SYNC_DSN=$(python -c 'import os; print(os.environ["GUARDAXIS_TEST_PG_MIGRATOR_DSN"].replace("postgresql+asyncpg://", "postgresql+psycopg://", 1))')
           alembic -x sqlalchemy.url="$MIGRATOR_SYNC_DSN" upgrade head
           alembic -x sqlalchemy.url="$MIGRATOR_SYNC_DSN" upgrade head
