@@ -206,42 +206,129 @@ def test_migrator_set_only_fn_owner_memberships_and_supabase_createrole_compat(p
             )
         )
 
-        # guardaxis_app must never become a member of guardaxis_migrator
+        # Unsafe ADMIN TRUE on migrator -> fn_owner must be rejected
+        pg16_conn.execute(
+            text(
+                "GRANT guardaxis_auth_fn_owner TO guardaxis_migrator "
+                "WITH INHERIT FALSE, SET TRUE, ADMIN TRUE"
+            )
+        )
+        with pytest.raises(RuntimeError, match="unauthorized"):
+            validate_all_protected_roles(pg16_conn)
+        pg16_conn.execute(
+            text("REVOKE guardaxis_auth_fn_owner FROM guardaxis_migrator")
+        )
+        pg16_conn.execute(
+            text(
+                "GRANT guardaxis_auth_fn_owner TO guardaxis_migrator "
+                "WITH INHERIT FALSE, SET TRUE, ADMIN FALSE"
+            )
+        )
+
+        # guardaxis_app must never become a member of guardaxis_migrator or fn_owner
         pg16_conn.execute(text("GRANT guardaxis_migrator TO guardaxis_app"))
         with pytest.raises(RuntimeError, match="unauthorized"):
             validate_all_protected_roles(pg16_conn)
         pg16_conn.execute(text("REVOKE guardaxis_migrator FROM guardaxis_app"))
 
-        # Supabase-style NOSUPERUSER CREATEROLE bootstrap role holding ADMIN-only
-        # creator membership (inherit=false, set=false, admin=true) is permitted,
-        # while SET TRUE on that CREATEROLE role is rejected.
+        pg16_conn.execute(text("GRANT guardaxis_auth_fn_owner TO guardaxis_app"))
+        with pytest.raises(RuntimeError, match="unauthorized"):
+            validate_all_protected_roles(pg16_conn)
+        pg16_conn.execute(text("REVOKE guardaxis_auth_fn_owner FROM guardaxis_app"))
+
+        # Unrelated NOSUPERUSER CREATEROLE role (not the database bootstrap owner)
+        # MUST be rejected even with ADMIN-only membership on protected roles.
         pg16_conn.execute(
             text("CREATE ROLE q2_test_attacker WITH LOGIN NOSUPERUSER CREATEROLE NOBYPASSRLS")
         )
-        pg16_conn.execute(
-            text(
-                "GRANT guardaxis_migrator TO q2_test_attacker "
-                "WITH INHERIT FALSE, SET FALSE, ADMIN TRUE"
+        for target_role in ("guardaxis_migrator", "guardaxis_app", "guardaxis_auth_fn_owner"):
+            pg16_conn.execute(
+                text(
+                    f"GRANT {target_role} TO q2_test_attacker "
+                    "WITH INHERIT FALSE, SET FALSE, ADMIN TRUE"
+                )
             )
-        )
-        validate_all_protected_roles(pg16_conn)
-
-        pg16_conn.execute(
-            text(
-                "GRANT guardaxis_migrator TO q2_test_attacker "
-                "WITH INHERIT FALSE, SET TRUE, ADMIN TRUE"
-            )
-        )
-        with pytest.raises(RuntimeError, match="unauthorized member role"):
-            validate_all_protected_roles(pg16_conn)
+            with pytest.raises(RuntimeError, match="unauthorized member role"):
+                validate_all_protected_roles(pg16_conn)
+            pg16_conn.execute(text(f"REVOKE {target_role} FROM q2_test_attacker"))
     finally:
-        pg16_conn.execute(
-            text("REVOKE guardaxis_migrator FROM guardaxis_app")
-        )
-        pg16_conn.execute(
-            text("REVOKE guardaxis_migrator FROM q2_test_attacker")
-        )
+        pg16_conn.execute(text("REVOKE guardaxis_migrator FROM guardaxis_app"))
+        pg16_conn.execute(text("REVOKE guardaxis_auth_fn_owner FROM guardaxis_app"))
+        for target_role in ("guardaxis_migrator", "guardaxis_app", "guardaxis_auth_fn_owner"):
+            pg16_conn.execute(text(f"REVOKE {target_role} FROM q2_test_attacker"))
         pg16_conn.execute(text("DROP ROLE IF EXISTS q2_test_attacker"))
+        pg16_conn.execute(
+            text("REVOKE guardaxis_auth_fn_owner, guardaxis_audit_fn_owner FROM guardaxis_migrator")
+        )
+        pg16_conn.execute(
+            text(
+                "GRANT guardaxis_auth_fn_owner, guardaxis_audit_fn_owner "
+                "TO guardaxis_migrator WITH INHERIT FALSE, SET TRUE, ADMIN FALSE"
+            )
+        )
+
+
+def test_legitimate_supabase_db_owner_admin_only_accepted_and_set_rejected(pg16_conn) -> None:
+    db_name = "q2_test_supa_bootstrap_db"
+    pg16_conn.execute(
+        text("CREATE ROLE q2_test_supa_owner WITH LOGIN NOSUPERUSER CREATEROLE CREATEDB NOBYPASSRLS")
+    )
+    pg16_conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
+    pg16_conn.execute(text(f"CREATE DATABASE {db_name} OWNER q2_test_supa_owner"))
+    supa_dsn = _pg16_dsn().rsplit("/", 1)[0] + f"/{db_name}"
+    supa_engine = create_engine(supa_dsn)
+    try:
+        with supa_engine.connect() as sconn:
+            sconn = sconn.execution_options(isolation_level="AUTOCOMMIT")
+            sconn.execute(
+                text(
+                    "GRANT guardaxis_migrator, guardaxis_app, guardaxis_auth_fn_owner, "
+                    "guardaxis_audit_fn_owner, guardaxis_control_plane, guardaxis_auth_broker "
+                    "TO q2_test_supa_owner WITH INHERIT FALSE, SET FALSE, ADMIN TRUE"
+                )
+            )
+            sconn.execute(
+                text("REVOKE guardaxis_auth_fn_owner, guardaxis_audit_fn_owner FROM guardaxis_migrator")
+            )
+            sconn.execute(
+                text(
+                    "GRANT guardaxis_auth_fn_owner, guardaxis_audit_fn_owner "
+                    "TO guardaxis_migrator WITH INHERIT FALSE, SET TRUE, ADMIN FALSE"
+                )
+            )
+            # Legitimate database bootstrap owner with ADMIN-only passes
+            validate_all_protected_roles(sconn)
+
+            # Escalating that bootstrap owner to SET TRUE or INHERIT TRUE fails closed
+            sconn.execute(
+                text(
+                    "GRANT guardaxis_migrator TO q2_test_supa_owner "
+                    "WITH INHERIT FALSE, SET TRUE, ADMIN TRUE"
+                )
+            )
+            with pytest.raises(RuntimeError, match="unauthorized member role"):
+                validate_all_protected_roles(sconn)
+            sconn.execute(
+                text(
+                    "GRANT guardaxis_migrator TO q2_test_supa_owner "
+                    "WITH INHERIT TRUE, SET FALSE, ADMIN TRUE"
+                )
+            )
+            with pytest.raises(RuntimeError, match="unauthorized member role"):
+                validate_all_protected_roles(sconn)
+    finally:
+        supa_engine.dispose()
+        pg16_conn.execute(
+            text(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = :d AND pid <> pg_backend_pid()"
+            ),
+            {"d": db_name},
+        )
+        pg16_conn.execute(text(f"DROP DATABASE IF EXISTS {db_name}"))
+        for role_name, _ in PROTECTED_ROLES:
+            pg16_conn.execute(text(f"REVOKE {role_name} FROM q2_test_supa_owner"))
+        pg16_conn.execute(text("DROP ROLE IF EXISTS q2_test_supa_owner"))
         pg16_conn.execute(
             text("REVOKE guardaxis_auth_fn_owner, guardaxis_audit_fn_owner FROM guardaxis_migrator")
         )

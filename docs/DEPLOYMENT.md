@@ -94,11 +94,14 @@ MIGRATION_DATABASE_URL="postgresql+psycopg://<migrator_user>:<password>@<host>:5
 
 4. Configure the runtime service with `DATABASE_URL` using `guardaxis_app` (`postgresql+asyncpg://...`), never `guardaxis_migrator` or `postgres`.
 
-### Supabase Limitations
+### Supabase Limitations & Connection Endpoints
 
 - **No superuser / `pg_ls_waldir()`:** Managed Supabase `postgres` is `NOSUPERUSER`, and `guardaxis_app` cannot call superuser-only catalog functions such as `pg_catalog.pg_ls_waldir()` unless explicitly granted by the provider.
 - **PostgreSQL 16+ `pg_auth_members`:** Migration `0012` queries `inherit_option` and `set_option` in `pg_catalog.pg_auth_members`, requiring PostgreSQL 16+.
-- **Direct connection for migrations:** Run Alembic against the direct (session-mode) PostgreSQL endpoint rather than a transaction-mode connection pooler so `SET LOCAL ROLE` and transactional DDL behave deterministically.
+- **Direct PostgreSQL endpoint vs. Supabase poolers:**
+  - **Direct PostgreSQL endpoint** (`db.<project-ref>.supabase.co:5432`): Direct connection to the PostgreSQL server (not a pooler). Supports `SET LOCAL ROLE` and transactional DDL for Alembic migrations, though it may require IPv6 connectivity unless the Supabase IPv4 add-on is enabled.
+  - **Supabase Session Pooler (session mode, port `5432`):** Session-mode connection pooler (`<region>.pooler.supabase.com:5432`). Holds a dedicated backend session per client connection, supports `SET LOCAL ROLE` and transactional DDL, and is the recommended IPv4-compatible option for running Alembic migrations (`MIGRATION_DATABASE_URL` as `guardaxis_migrator`) or runtime connections when the direct endpoint is unreachable over IPv4.
+  - **Supabase Transaction Pooler (transaction mode, port `6543`):** Transaction-mode pooling (`<region>.pooler.supabase.com:6543`). **Do not** use Transaction Pooler for Alembic migrations (`0005`–`0013` require session-consistent `SET LOCAL ROLE` and transactional DDL).
 
 ### Post-Migration Verification Queries
 

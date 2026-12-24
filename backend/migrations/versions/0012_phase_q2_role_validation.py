@@ -204,6 +204,13 @@ def _validate_role_memberships(conn, role_name: str) -> None:
                 m.rolname AS member_role,
                 m.rolsuper AS member_rolsuper,
                 m.rolcreaterole AS member_rolcreaterole,
+                (
+                    m.oid = (
+                        SELECT d.datdba
+                        FROM pg_catalog.pg_database d
+                        WHERE d.datname = pg_catalog.current_database()
+                    )
+                ) AS member_is_db_owner,
                 mc.depth,
                 mc.inherit_option,
                 mc.set_option,
@@ -228,17 +235,20 @@ def _validate_role_memberships(conn, role_name: str) -> None:
         ):
             return True
         # PostgreSQL 16+ non-superuser CREATEROLE bootstrap roles (e.g., Supabase
-        # `postgres`) automatically receive ADMIN-only (no INHERIT, no SET)
-        # membership on roles they create, which also appears at depth 2 via
-        # guardaxis_migrator -> fn_owner without granting SET or INHERIT.
-        is_createrole_admin_only = bool(
-            row.member_rolsuper is False
+        # `postgres`, which owns the current database) automatically receive
+        # ADMIN-only (no INHERIT, no SET) membership on roles they create, which
+        # also appears at depth 2 via guardaxis_migrator -> fn_owner without
+        # granting SET or INHERIT.  Never accept arbitrary CREATEROLE roles that
+        # do not own the current database.
+        is_bootstrap_db_owner_admin_only = bool(
+            row.member_is_db_owner is True
+            and row.member_rolsuper is False
             and row.member_rolcreaterole is True
             and row.inherit_option is False
             and row.set_option is False
             and row.admin_option is True
         )
-        if not is_createrole_admin_only:
+        if not is_bootstrap_db_owner_admin_only:
             return False
         if row.depth == 1:
             return True

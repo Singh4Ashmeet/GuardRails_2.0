@@ -10,29 +10,80 @@
 --   guardaxis_control_plane
 --   guardaxis_auth_broker
 --
--- Never grant LOGIN, SUPERUSER, CREATEDB, CREATEROLE, or BYPASSRLS to any
--- GuardAxis role, and never assign passwords to NOLOGIN function-owner roles.
+-- Never grant SUPERUSER, CREATEDB, CREATEROLE, BYPASSRLS, or REPLICATION to any
+-- GuardAxis role, never assign passwords to NOLOGIN function-owner roles, and
+-- never silently repair an existing role with unsafe attributes.
 
 DO $$
+DECLARE
+    v_role record;
+    v_login boolean;
+    v_super boolean;
+    v_createdb boolean;
+    v_createrole boolean;
+    v_bypassrls boolean;
+    v_replication boolean;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'guardaxis_migrator') THEN
-        CREATE ROLE guardaxis_migrator WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'guardaxis_app') THEN
-        CREATE ROLE guardaxis_app WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'guardaxis_control_plane') THEN
-        CREATE ROLE guardaxis_control_plane WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'guardaxis_auth_broker') THEN
-        CREATE ROLE guardaxis_auth_broker WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'guardaxis_auth_fn_owner') THEN
-        CREATE ROLE guardaxis_auth_fn_owner WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION;
-    END IF;
-    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'guardaxis_audit_fn_owner') THEN
-        CREATE ROLE guardaxis_audit_fn_owner WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION;
-    END IF;
+    FOR v_role IN
+        SELECT * FROM (
+            VALUES
+                ('guardaxis_migrator', true),
+                ('guardaxis_app', true),
+                ('guardaxis_control_plane', true),
+                ('guardaxis_auth_broker', true),
+                ('guardaxis_auth_fn_owner', false),
+                ('guardaxis_audit_fn_owner', false)
+        ) AS roles(role_name, must_login)
+    LOOP
+        SELECT
+            rolcanlogin,
+            rolsuper,
+            rolcreatedb,
+            rolcreaterole,
+            rolbypassrls,
+            rolreplication
+        INTO
+            v_login,
+            v_super,
+            v_createdb,
+            v_createrole,
+            v_bypassrls,
+            v_replication
+        FROM pg_catalog.pg_roles
+        WHERE rolname = v_role.role_name;
+
+        IF NOT FOUND THEN
+            IF v_role.must_login THEN
+                EXECUTE format(
+                    'CREATE ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION',
+                    v_role.role_name
+                );
+            ELSE
+                EXECUTE format(
+                    'CREATE ROLE %I WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION',
+                    v_role.role_name
+                );
+            END IF;
+        ELSE
+            IF v_login IS DISTINCT FROM v_role.must_login
+               OR v_super
+               OR v_createdb
+               OR v_createrole
+               OR v_bypassrls
+               OR v_replication THEN
+                RAISE EXCEPTION
+                    'Existing GuardAxis role "%" has unsafe or mismatched attributes (login=%, expected_login=%, super=%, createdb=%, createrole=%, bypassrls=%, replication=%). Refusing to silently repair.',
+                    v_role.role_name,
+                    v_login,
+                    v_role.must_login,
+                    v_super,
+                    v_createdb,
+                    v_createrole,
+                    v_bypassrls,
+                    v_replication;
+            END IF;
+        END IF;
+    END LOOP;
 END
 $$;
 
