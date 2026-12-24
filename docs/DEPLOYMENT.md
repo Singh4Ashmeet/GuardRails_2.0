@@ -84,7 +84,7 @@ GuardAxis separates database duties across six least-privilege roles (all `NOSUP
 
 On Supabase, `postgres` is not a superuser and `guardaxis_migrator` intentionally lacks `CREATEROLE`. Before running Alembic on a fresh Supabase database:
 
-1. Connect once as the Supabase `postgres` admin role and run `scripts/bootstrap_pg_roles.sql`.
+1. Connect once as the current database owner with `CREATEROLE` (for Supabase, the `postgres` role) and run `scripts/bootstrap_pg_roles.sql` (which enforces that executor requirement and fails closed on any unsafe existing role attributes or unexpected memberships).
 2. Set unique, high-entropy passwords on the four `LOGIN` roles (`guardaxis_migrator`, `guardaxis_app`, `guardaxis_control_plane`, `guardaxis_auth_broker`).
 3. Run Alembic using `MIGRATION_DATABASE_URL` configured for `guardaxis_migrator` (never `guardaxis_app`, and never `postgres` after bootstrap because `SET LOCAL ROLE` in `0005`–`0013` requires `guardaxis_migrator`'s `SET`-only membership):
 
