@@ -15,6 +15,7 @@ import httpx
 from backend.core.logging_utils import log_event
 from backend.core.metrics import runtime_metrics
 from backend.services.failure_policy_registry import FailurePolicyRegistry
+from config.settings import settings
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +153,15 @@ class DependencyHealthManager:
             state = DependencyState.UNAVAILABLE
             reason = _safe_reason(exc)
             runtime_metrics.increment("dependency_check_failures")
+            log_event(
+                logger,
+                logging.ERROR,
+                "dependency_check_failed",
+                dependency=spec.name,
+                error_type=type(exc).__name__,
+                reason=reason,
+                is_programming_error=isinstance(exc, (NameError, AttributeError, TypeError, ImportError)),
+            )
         duration_ms = int((time.perf_counter() - started) * 1000)
         policy_mode = self._policy_mode(spec.policy_name)
         return DependencyResult(
@@ -229,25 +239,110 @@ async def check_sqlalchemy(session_factory) -> None:
         await session.execute(text("SELECT 1"))
 
 
-async def check_postgresql_wal(session_factory) -> None:
-    """Read WAL directory usage and fail closed when the probe is unavailable."""
-    async with session_factory() as session:
-        result = await session.execute(
-            text(
-                """
-                SELECT COALESCE(SUM(size), 0)::bigint AS wal_bytes,
-                       pg_catalog.pg_size_bytes(current_setting('max_wal_size'))::bigint AS max_wal_bytes
-                FROM pg_catalog.pg_ls_waldir()
-                """
-            )
+def _is_permission_denied(exc: Exception) -> bool:
+    """Return True when a database probe failed due to missing SQL privileges."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        sqlstate = getattr(cur, "sqlstate", None) or getattr(cur, "pgcode", None)
+        if sqlstate == "42501":
+            return True
+        name = type(cur).__name__.lower()
+        msg = str(cur).lower()
+        if "insufficientprivilege" in name or "permission denied" in msg:
+            return True
+        cur = getattr(cur, "orig", None) or cur.__cause__ or cur.__context__
+    return False
+
+
+def _validated_wal_thresholds() -> tuple[int, int]:
+    """Validate WAL warning and critical thresholds from runtime settings."""
+    warn = getattr(settings, "WAL_CAPACITY_WARN_PERCENT", None)
+    critical = getattr(settings, "WAL_CAPACITY_CRITICAL_PERCENT", None)
+    if (
+        isinstance(warn, bool)
+        or isinstance(critical, bool)
+        or not isinstance(warn, int)
+        or not isinstance(critical, int)
+        or warn <= 0
+        or critical >= 100
+        or warn >= critical
+    ):
+        log_event(
+            logger,
+            logging.ERROR,
+            "postgresql_wal_settings_invalid",
+            warn_type=type(warn).__name__,
+            critical_type=type(critical).__name__,
         )
-        wal_bytes, max_wal_bytes = result.one()
+        raise RuntimeError("wal_capacity_settings_invalid")
+    return warn, critical
+
+
+async def check_postgresql_wal(session_factory) -> None:
+    """Read WAL directory usage, or fall back to non-superuser WAL LSN checks when denied."""
+    warn_percent, critical_percent = _validated_wal_thresholds()
+    async with session_factory() as session:
+        try:
+            result = await session.execute(
+                text(
+                    """
+                    SELECT COALESCE(SUM(size), 0)::bigint AS wal_bytes,
+                           pg_catalog.pg_size_bytes(current_setting('max_wal_size'))::bigint AS max_wal_bytes
+                    FROM pg_catalog.pg_ls_waldir()
+                    """
+                )
+            )
+            wal_bytes, max_wal_bytes = result.one()
+        except Exception as exc:
+            if not _is_permission_denied(exc):
+                raise
+            log_event(
+                logger,
+                logging.WARNING,
+                "postgresql_wal_directory_probe_denied",
+                error_type=type(exc).__name__,
+                fallback="wal_lsn_stat_probe",
+                capacity_verified=False,
+                operational_verified=True,
+                monitoring_requirement="external_provider_wal_and_disk_metrics",
+            )
+            rollback = getattr(session, "rollback", None)
+            if rollback is not None:
+                await rollback()
+            fb_result = await session.execute(
+                text(
+                    """
+                    SELECT pg_catalog.pg_is_in_recovery() AS in_recovery,
+                           pg_catalog.pg_current_wal_lsn()::text AS current_lsn,
+                           pg_catalog.pg_size_bytes(current_setting('max_wal_size'))::bigint AS max_wal_bytes,
+                           w.wal_records,
+                           w.wal_bytes
+                    FROM pg_catalog.pg_stat_wal AS w
+                    """
+                )
+            )
+            in_recovery, current_lsn, fb_max_wal_bytes, wal_records, fb_wal_bytes = fb_result.one()
+            if in_recovery is not False:
+                raise RuntimeError("wal_primary_in_recovery")
+            if not current_lsn or not str(current_lsn).strip():
+                raise RuntimeError("wal_lsn_unavailable")
+            if not fb_max_wal_bytes or int(fb_max_wal_bytes) <= 0:
+                raise RuntimeError("wal_capacity_unavailable")
+            if wal_records is None or fb_wal_bytes is None:
+                raise RuntimeError("wal_stat_unavailable")
+            # Capacity on disk cannot be measured without pg_ls_waldir() privileges;
+            # represent capacity monitoring explicitly as degraded/unverified while
+            # confirming WAL is operational.
+            raise DependencyDegraded("wal_capacity_unverified_operational_only")
+
     if not max_wal_bytes or int(max_wal_bytes) <= 0:
         raise RuntimeError("wal_capacity_unavailable")
     usage = (int(wal_bytes) * 100) / int(max_wal_bytes)
-    if usage >= settings.WAL_CAPACITY_CRITICAL_PERCENT:
+    if usage >= critical_percent:
         raise RuntimeError("wal_capacity_critical")
-    if usage >= settings.WAL_CAPACITY_WARN_PERCENT:
+    if usage >= warn_percent:
         raise DependencyDegraded("wal_capacity_warning")
 
 

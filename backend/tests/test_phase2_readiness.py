@@ -158,3 +158,161 @@ async def test_initialize_readiness_configures_siem_forwarder(monkeypatch):
     assert len(configured) == 1
     assert isinstance(configured[0], FailurePolicyRegistry)
     assert main_mod.siem_forwarder is siem_forwarder
+
+
+class _FakeResult:
+    def __init__(self, row):
+        self._row = row
+
+    def one(self):
+        return self._row
+
+
+class _FakeSession:
+    def __init__(self, outcomes):
+        self._outcomes = list(outcomes)
+        self.rolled_back = False
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def rollback(self):
+        self.rolled_back = True
+
+    async def execute(self, _stmt):
+        outcome = self._outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return _FakeResult(outcome)
+
+
+@pytest.mark.asyncio
+async def test_check_postgresql_wal_thresholds_and_success():
+    from backend.services.readiness import DependencyDegraded, check_postgresql_wal
+
+    # Healthy below warn threshold (50%)
+    await check_postgresql_wal(lambda: _FakeSession([(500, 1000)]))
+
+    # Warning threshold (85%) raises DependencyDegraded
+    with pytest.raises(DependencyDegraded, match="wal_capacity_warning"):
+        await check_postgresql_wal(lambda: _FakeSession([(850, 1000)]))
+
+    # Critical threshold (96%) raises RuntimeError
+    with pytest.raises(RuntimeError, match="wal_capacity_critical"):
+        await check_postgresql_wal(lambda: _FakeSession([(960, 1000)]))
+
+
+@pytest.mark.asyncio
+async def test_check_postgresql_wal_invalid_settings_fail_closed(monkeypatch):
+    from types import SimpleNamespace
+    import backend.services.readiness as readiness_mod
+
+    monkeypatch.setattr(readiness_mod, "settings", SimpleNamespace(WAL_CAPACITY_WARN_PERCENT=0, WAL_CAPACITY_CRITICAL_PERCENT=95))
+    with pytest.raises(RuntimeError, match="wal_capacity_settings_invalid"):
+        await readiness_mod.check_postgresql_wal(lambda: _FakeSession([(100, 1000)]))
+
+    monkeypatch.setattr(readiness_mod, "settings", SimpleNamespace(WAL_CAPACITY_WARN_PERCENT=95, WAL_CAPACITY_CRITICAL_PERCENT=80))
+    with pytest.raises(RuntimeError, match="wal_capacity_settings_invalid"):
+        await readiness_mod.check_postgresql_wal(lambda: _FakeSession([(100, 1000)]))
+
+    monkeypatch.setattr(readiness_mod, "settings", SimpleNamespace())
+    with pytest.raises(RuntimeError, match="wal_capacity_settings_invalid"):
+        await readiness_mod.check_postgresql_wal(lambda: _FakeSession([(100, 1000)]))
+
+
+@pytest.mark.asyncio
+async def test_check_postgresql_wal_permission_denied_supabase_fallback_and_logging(monkeypatch):
+    import logging
+    import backend.services.readiness as readiness_mod
+    from backend.services.readiness import DependencyDegraded, check_postgresql_wal
+
+    class _InsufficientPrivilegeError(Exception):
+        sqlstate = "42501"
+
+    events: list[tuple[int, str, dict]] = []
+    monkeypatch.setattr(
+        readiness_mod,
+        "log_event",
+        lambda _logger, level, event, **fields: events.append((level, event, fields)),
+    )
+
+    session = _FakeSession(
+        [
+            _InsufficientPrivilegeError("permission denied for function pg_ls_waldir"),
+            (False, "0/194AAD0", 1073741824, 25279, 9666414),
+        ]
+    )
+    with pytest.raises(DependencyDegraded, match="wal_capacity_unverified_operational_only"):
+        await check_postgresql_wal(lambda: session)
+    assert session.rolled_back is True
+    assert any(
+        level == logging.WARNING
+        and event == "postgresql_wal_directory_probe_denied"
+        and fields.get("fallback") == "wal_lsn_stat_probe"
+        and fields.get("capacity_verified") is False
+        and fields.get("operational_verified") is True
+        for level, event, fields in events
+    )
+
+    # Readiness report explicitly marks postgresql_wal degraded/unverified for capacity
+    rep_session = _FakeSession(
+        [
+            _InsufficientPrivilegeError("permission denied for function pg_ls_waldir"),
+            (False, "0/194AAD0", 1073741824, 25279, 9666414),
+        ]
+    )
+    manager = DependencyHealthManager(local_environment=False)
+    manager.configure_policy(FailurePolicyRegistry({}), state="recovered")
+    await manager.refresh(
+        (DependencySpec("postgresql_wal", "postgresql", True, lambda: check_postgresql_wal(lambda: rep_session)),),
+        force=True,
+    )
+    manager.mark_startup_complete()
+    pub = public_report(manager.report())
+    assert pub["status"] == "ready"
+    assert pub["dependencies"][0]["state"] == "degraded"
+    assert pub["dependencies"][0]["reason"] == "wal_capacity_unverified_operational_only"
+
+    # If fallback detects standby recovery, it fails closed (UNAVAILABLE)
+    recovery_session = _FakeSession(
+        [
+            _InsufficientPrivilegeError("permission denied for function pg_ls_waldir"),
+            (True, "0/194AAD0", 1073741824, 25279, 9666414),
+        ]
+    )
+    with pytest.raises(RuntimeError, match="wal_primary_in_recovery"):
+        await check_postgresql_wal(lambda: recovery_session)
+
+
+@pytest.mark.asyncio
+async def test_readiness_distinguishes_programming_error_in_internal_logs(monkeypatch):
+    import logging
+    import backend.services.readiness as readiness_mod
+
+    events: list[tuple[int, str, dict]] = []
+    monkeypatch.setattr(
+        readiness_mod,
+        "log_event",
+        lambda _logger, level, event, **fields: events.append((level, event, fields)),
+    )
+
+    async def buggy_probe() -> None:
+        raise NameError("settings")
+
+    manager = DependencyHealthManager(local_environment=False)
+    manager.configure_policy(FailurePolicyRegistry({}), state="recovered")
+    await manager.refresh((DependencySpec("postgresql_wal", "postgresql", True, buggy_probe),), force=True)
+    manager.mark_startup_complete()
+    report = manager.report()
+    assert report.ready is False
+    assert public_report(report)["dependencies"][0]["reason"] == "check_failed"
+    assert any(
+        level == logging.ERROR
+        and event == "dependency_check_failed"
+        and fields.get("error_type") == "NameError"
+        and fields.get("is_programming_error") is True
+        for level, event, fields in events
+    )

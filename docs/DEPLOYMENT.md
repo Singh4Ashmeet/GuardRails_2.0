@@ -96,7 +96,7 @@ MIGRATION_DATABASE_URL="postgresql+psycopg://<migrator_user>:<password>@<host>:5
 
 ### Supabase Limitations & Connection Endpoints
 
-- **No superuser / `pg_ls_waldir()`:** Managed Supabase `postgres` is `NOSUPERUSER`, and `guardaxis_app` cannot call superuser-only catalog functions such as `pg_catalog.pg_ls_waldir()` unless explicitly granted by the provider.
+- **No superuser / `pg_ls_waldir()` & WAL capacity monitoring:** Managed Supabase `postgres` is `NOSUPERUSER`, and least-privilege `guardaxis_app` cannot call `pg_catalog.pg_ls_waldir()` (do **not** grant `SUPERUSER`, `BYPASSRLS`, or `pg_monitor` to `guardaxis_app`). When `pg_ls_waldir()` is denied, `GET /health/ready` falls back to non-superuser WAL operational checks (`pg_is_in_recovery()`, `pg_current_wal_lsn()`, `pg_stat_wal`) and explicitly reports `postgresql_wal` as `degraded` (`wal_capacity_unverified_operational_only`). Because WAL disk capacity cannot be measured by `guardaxis_app`, operators **must** monitor actual WAL/disk storage pressure via Supabase platform metrics and disk/WAL usage alerts (Supabase Dashboard or Prometheus metrics endpoint).
 - **PostgreSQL 16+ `pg_auth_members`:** Migration `0012` queries `inherit_option` and `set_option` in `pg_catalog.pg_auth_members`, requiring PostgreSQL 16+.
 - **Direct PostgreSQL endpoint vs. Supabase poolers:**
   - **Direct PostgreSQL endpoint** (`db.<project-ref>.supabase.co:5432`): Direct connection to the PostgreSQL server (not a pooler). Supports `SET LOCAL ROLE` and transactional DDL for Alembic migrations, though it may require IPv6 connectivity unless the Supabase IPv4 add-on is enabled.
