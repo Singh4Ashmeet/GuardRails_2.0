@@ -23,7 +23,7 @@ export default function AdminPanel({ user }) {
   }
 
   return (
-    <section className="panel flex h-full flex-col p-5">
+    <section className="panel admin-panel flex h-full flex-col p-5">
       <div className="mb-4">
         <p className="text-xs uppercase tracking-[0.22em] text-slate-400">Admin Panel</p>
         <h2 className="text-xl font-semibold text-white">Operator Directory</h2>
@@ -53,7 +53,7 @@ export default function AdminPanel({ user }) {
               </p>
             </div>
           )}
-          <pre className="mt-3 whitespace-pre-wrap text-xs text-slate-300">
+          <pre className="admin-json mt-3 whitespace-pre-wrap text-xs text-slate-300">
             {JSON.stringify(systemStatus, null, 2)}
           </pre>
         </div>

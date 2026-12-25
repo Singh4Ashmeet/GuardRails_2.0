@@ -29,7 +29,7 @@ export default function AlertList({ alerts, onSelect, streamStatus }) {
   }, [dispatch, filteredAlerts, onSelect]);
 
   return (
-    <section className="panel flex h-full flex-col p-5">
+    <section className="panel alert-panel flex h-full flex-col p-5">
       <div className="mb-4 flex items-center justify-between gap-3">
         <div>
           <p className="text-xs uppercase tracking-[0.22em] text-slate-400">Live Escalations</p>
@@ -40,7 +40,7 @@ export default function AlertList({ alerts, onSelect, streamStatus }) {
         </span>
       </div>
 
-      <div className="mb-4 grid gap-3 sm:grid-cols-2">
+      <div className="alert-filter-grid mb-4 grid gap-3 sm:grid-cols-2">
         <label className="text-sm text-slate-300">
           Status
           <select
@@ -67,14 +67,14 @@ export default function AlertList({ alerts, onSelect, streamStatus }) {
         </label>
       </div>
 
-      <div className="overflow-hidden rounded-3xl border border-white/10">
-        <div className="grid grid-cols-[1.1fr,0.8fr,0.8fr,0.7fr] gap-3 bg-white/5 px-4 py-3 text-xs uppercase tracking-[0.18em] text-slate-400">
+      <div className="alert-table overflow-hidden rounded-3xl border border-white/10">
+        <div className="alert-table-head grid gap-3 bg-white/5 px-4 py-3 text-xs uppercase tracking-[0.18em] text-slate-400">
           <span>Conversation</span>
           <span>Stage</span>
           <span>Risk</span>
           <span>Status</span>
         </div>
-        <div className="max-h-[32rem] overflow-y-auto">
+        <div className="alert-table-body max-h-[32rem] overflow-y-auto">
           {filteredAlerts.map((alert) => (
             <button
               key={alert.audit_id}
@@ -83,7 +83,7 @@ export default function AlertList({ alerts, onSelect, streamStatus }) {
                 dispatch(selectAlert(alert));
                 onSelect(alert);
               }}
-              className="focus-ring grid w-full grid-cols-[1.1fr,0.8fr,0.8fr,0.7fr] gap-3 border-t border-white/5 px-4 py-4 text-left transition hover:bg-white/5"
+              className="alert-row focus-ring grid w-full gap-3 border-t border-white/5 px-4 py-4 text-left transition hover:bg-white/5"
             >
               <div>
                 <p className="font-medium text-white">{alert.conv_id}</p>

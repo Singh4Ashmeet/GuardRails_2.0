@@ -44,7 +44,7 @@ export default function ConversationViewer({ conversation, audit, caseData }) {
 
   return (
     <section className="panel flex h-full flex-col p-5">
-      <div className="mb-4 flex items-center justify-between">
+      <div className="conversation-header mb-4 flex items-center justify-between">
         <div>
           <p className="text-xs uppercase tracking-[0.22em] text-slate-400">Conversation Viewer</p>
           <h2 className="text-xl font-semibold text-white">{audit?.conv_id || "Select a case"}</h2>
