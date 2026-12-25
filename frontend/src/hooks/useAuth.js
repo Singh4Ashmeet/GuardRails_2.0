@@ -38,6 +38,9 @@ export function useAuth() {
       const { payload } = await apiLogin(organizationSlug, email, password, displayName);
       await refreshUser();
       return payload;
+    } catch (requestError) {
+      setError(requestError.message);
+      throw requestError;
     } finally {
       setLoading(false);
     }

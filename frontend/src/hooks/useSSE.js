@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "";
 const API_KEY = localStorage.getItem("guardaxis.apiKey") || import.meta.env.VITE_GUARDAXIS_API_KEY || "guardaxis-dev-key";
 
-export function useSSE(path, onEvent) {
+export function useSSE(path, onEvent, enabled = true) {
   const [status, setStatus] = useState("connecting");
   const retryRef = useRef(1000);
   const onEventRef = useRef(onEvent);
@@ -18,7 +18,7 @@ export function useSSE(path, onEvent) {
     let reconnectTimer;
     const sessionToken = localStorage.getItem("guardaxis.sessionToken") || localStorage.getItem("session_token") || "";
 
-    if (!sessionToken) {
+    if (!enabled || !sessionToken) {
       setStatus("idle");
       return undefined;
     }
@@ -82,7 +82,7 @@ export function useSSE(path, onEvent) {
       controller?.abort();
       window.clearTimeout(reconnectTimer);
     };
-  }, [path]);
+  }, [enabled, path]);
 
   return { status };
 }

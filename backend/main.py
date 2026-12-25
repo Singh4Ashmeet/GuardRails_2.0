@@ -595,3 +595,14 @@ async def api_internal_analytics_summary(
 ):
     """Internal analytics alias under the /api namespace."""
     return await internal_analytics_summary(identity=identity)
+
+
+@app.get("/{frontend_path:path}", include_in_schema=False)
+async def frontend_spa_fallback(frontend_path: str):
+    """Serve the frontend shell for client-side routes such as /sign-in and /workspace."""
+    index_path = _FRONTEND_DIST / "index.html"
+    if frontend_path.startswith("api/"):
+        return JSONResponse({"detail": "Not Found"}, status_code=404)
+    if index_path.is_file():
+        return FileResponse(index_path)
+    return JSONResponse({"detail": "Not Found"}, status_code=404)

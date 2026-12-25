@@ -2,13 +2,19 @@ import { useEffect, useState } from "react";
 
 import { apiRequest } from "../services/api";
 
-export function useMetrics(intervalMs = 10000) {
+export function useMetrics(intervalMs = 10000, enabled = true) {
   const [metrics, setMetrics] = useState(null);
   const [error, setError] = useState("");
 
   useEffect(() => {
     let active = true;
     let timerId;
+
+    if (!enabled) {
+      setMetrics(null);
+      setError("");
+      return undefined;
+    }
 
     async function load() {
       try {
@@ -32,7 +38,7 @@ export function useMetrics(intervalMs = 10000) {
       active = false;
       window.clearTimeout(timerId);
     };
-  }, [intervalMs]);
+  }, [enabled, intervalMs]);
 
   return { metrics, error };
 }
