@@ -32,10 +32,10 @@ export function useAuth() {
     }
   }
 
-  async function login(email, password, displayName) {
+  async function login(organizationSlug, email, password, displayName) {
     setLoading(true);
     try {
-      const { payload } = await apiLogin(email, password, displayName);
+      const { payload } = await apiLogin(organizationSlug, email, password, displayName);
       await refreshUser();
       return payload;
     } finally {

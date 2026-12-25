@@ -76,10 +76,11 @@ export async function apiRequest(path, { method = "GET", body, headers = {}, res
   return response.json();
 }
 
-export async function login(email, password = "", displayName = "") {
+export async function login(organizationSlug, email, password = "", displayName = "") {
   const payload = await apiRequest("/login", {
     method: "POST",
     body: {
+      organization_slug: organizationSlug,
       email,
       password,
       display_name: displayName || email

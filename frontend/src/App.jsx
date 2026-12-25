@@ -23,6 +23,7 @@ const ComplianceExport = lazy(() => import("./components/ComplianceExport"));
 const MetricsDashboard = lazy(() => import("./components/MetricsDashboard"));
 
 function LoginCard({ onLogin, loading, error }) {
+  const [organizationSlug, setOrganizationSlug] = useState("guardaxis");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [name, setName] = useState("");
@@ -36,6 +37,15 @@ function LoginCard({ onLogin, loading, error }) {
           Analyst triage, live escalations, and compliance review in one place.
         </p>
         <div className="mt-6 grid gap-4">
+          <label className="text-sm text-slate-300">
+            Organization
+            <input
+              className="focus-ring mt-2 w-full rounded-3xl border border-white/10 bg-slate-950/70 px-4 py-3"
+              value={organizationSlug}
+              onChange={(event) => setOrganizationSlug(event.target.value)}
+              placeholder="guardaxis"
+            />
+          </label>
           <label className="text-sm text-slate-300">
             Email
             <input
@@ -64,7 +74,7 @@ function LoginCard({ onLogin, loading, error }) {
           <button
             type="button"
             className="focus-ring rounded-3xl bg-blue-500 px-4 py-3 font-semibold text-white"
-            onClick={() => onLogin(email, password, name)}
+            onClick={() => onLogin(organizationSlug, email, password, name)}
           >
             {loading ? "Signing In..." : "Sign In"}
           </button>
