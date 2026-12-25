@@ -18,7 +18,8 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
@@ -438,6 +439,23 @@ app.include_router(auth_compat_router, prefix="/api")
 app.include_router(admin_router, prefix="/api")
 app.include_router(conversation_router, prefix="/api")
 app.include_router(control_plane_router, prefix="/api")
+
+
+_FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
+_FRONTEND_ASSETS = _FRONTEND_DIST / "assets"
+if _FRONTEND_ASSETS.is_dir() and (_FRONTEND_DIST / "index.html").is_file():
+    # The API service can serve the production console when Render builds the
+    # frontend bundle in the same service. API routes remain registered above.
+    app.mount("/assets", StaticFiles(directory=_FRONTEND_ASSETS), name="frontend-assets")
+
+
+@app.get("/", include_in_schema=False)
+async def frontend_index():
+    """Serve the operator console when a production frontend bundle is present."""
+    index_path = _FRONTEND_DIST / "index.html"
+    if index_path.is_file():
+        return FileResponse(index_path)
+    return JSONResponse({"detail": "Not Found"}, status_code=404)
 
 
 @app.middleware("http")

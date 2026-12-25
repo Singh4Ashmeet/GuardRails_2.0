@@ -140,6 +140,25 @@ validation, and mandatory dependency checks succeed; otherwise it returns
 HTTP 503 with a safe dependency-state summary. Checks are bounded and cached,
 and readiness is withdrawn during shutdown.
 
+## Single-URL Render deployment
+
+The backend service can serve the production React operator console at `/` when
+Render builds `frontend/dist` in the same service. Configure the existing
+backend Render service with this build command:
+
+```bash
+pip install -r requirements.txt && npm --prefix frontend ci && npm --prefix frontend run build
+```
+
+Keep the start command pointed at `backend.main:app`, for example:
+
+```bash
+uvicorn backend.main:app --host 0.0.0.0 --port $PORT
+```
+
+The frontend build is optional locally; without `frontend/dist`, `/` remains a
+404 while the API and health endpoints continue to work.
+
 ## Failure Policy Initialization
 
 Non-local deployments require at least one signed Failure Policy bundle
