@@ -21,6 +21,7 @@ GuardAxis separates **local deterministic enforcement** from **centralized secur
 - **Tamper-Evident Audit & Compliance Exports:** Hash-chained `audit_log` and `audit_events` records, PDF audit reports (`reportlab`), and AES-256-GCM sealed conversation evidence artifacts (`SecurityEnvelope`).
 - **Operator Triage & Observability:** Assignment queue, live SSE alert stream (`/alerts/stream`), Splunk HEC / Syslog forwarding (`SIEMForwarder`), and JSON/Prometheus metrics.
 - **Embedded Middleware:** The `guardaxis` Python package performs local input/output inspection, tool-call inspection and authorization, bounded redacted event buffering, and offline health checks. Events can be delivered to the authenticated `/events` endpoint and stored in the tenant audit chain.
+- **Interactive Demo Bot:** Visit `/demo` to run messages through the real middleware and see input, tool, and output decisions in one trace. The demo uses no real account data or external tools.
 
 ---
 

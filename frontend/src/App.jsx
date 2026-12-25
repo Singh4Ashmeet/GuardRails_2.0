@@ -5,6 +5,7 @@ import AlertList from "./components/AlertList";
 import AnalystPanel from "./components/AnalystPanel";
 import AssignmentQueue from "./components/AssignmentQueue";
 import ConversationViewer from "./components/ConversationViewer";
+import DemoBot from "./components/DemoBot";
 import { useAuth } from "./hooks/useAuth";
 import { useMetrics } from "./hooks/useMetrics";
 import { useSSE } from "./hooks/useSSE";
@@ -126,6 +127,7 @@ function LandingPage({ onNavigate }) {
         <div className="landing-nav-links">
           <a href="#controls">Controls</a>
           <a href="#workflow">Workflow</a>
+          <button type="button" className="nav-demo focus-ring" onClick={() => onNavigate("/demo")}>Try the bot</button>
           <button type="button" className="nav-signin focus-ring" onClick={() => onNavigate("/sign-in")}>
             Sign in <span aria-hidden="true">↗</span>
           </button>
@@ -349,6 +351,7 @@ export default function App() {
 
   if (loading) return <div className="app-loading"><BrandLockup kicker="Loading secure session" /><span className="loading-line" /></div>;
   if (path === "/") return <LandingPage onNavigate={navigate} />;
+  if (path === "/demo") return <DemoBot onBack={() => navigate("/")} onNavigate={navigate} />;
   if (!user) return <LoginCard onLogin={handleLogin} onBack={() => navigate("/")} loading={loading} error={error} />;
   const workspacePath = ROUTE_META[path] ? path : "/workspace";
   const workspaceContent = {

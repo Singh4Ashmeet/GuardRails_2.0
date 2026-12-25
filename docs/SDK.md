@@ -51,3 +51,15 @@ in the tenant-scoped, hash-chained audit event ledger.
 The SDK is intentionally deterministic and fail-closed. It is a first Python
 middleware release; it does not claim to replace an application’s identity
 provider or isolated tool executor.
+
+## Interactive demo
+
+Open `https://guardrails-2-0.onrender.com/demo` to see the same three-stage
+flow in a small demonstration bot:
+
+1. Input guardrail decides whether the request can continue.
+2. Tool authorization checks the simulated `account.lookup` call when needed.
+3. Output guardrail checks the response before it is shown.
+
+The demo is deliberately disconnected from real accounts and tools. It is a
+product walkthrough and a safe way to validate the middleware behavior.
