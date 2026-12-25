@@ -2,7 +2,7 @@
 
 **Security and resilience infrastructure for AI applications.**
 
-GuardAxis combines a centralized platform for threat detection, policy enforcement, investigation, and resilient operations with a **planned** developer-integrated AI security middleware SDK.
+GuardAxis combines a centralized platform for threat detection, policy enforcement, investigation, and resilient operations with an embedded developer-integrated AI security middleware SDK.
 
 ---
 
@@ -20,6 +20,7 @@ GuardAxis separates **local deterministic enforcement** from **centralized secur
 - **Hardened Identity & Access Control:** Argon2id password authentication (`pwdlib[argon2]`), strict human vs. machine (`x-api-key`) principal separation, SHA-256-hashed session tokens with fail-closed Redis handling, canonical role validation (`ADMIN`, `ANALYST`, `AUDITOR`), and last-active-administrator protection (`pg_advisory_xact_lock` across PostgreSQL processes; process-local `asyncio.Lock` for single-process SQLite).
 - **Tamper-Evident Audit & Compliance Exports:** Hash-chained `audit_log` and `audit_events` records, PDF audit reports (`reportlab`), and AES-256-GCM sealed conversation evidence artifacts (`SecurityEnvelope`).
 - **Operator Triage & Observability:** Assignment queue, live SSE alert stream (`/alerts/stream`), Splunk HEC / Syslog forwarding (`SIEMForwarder`), and JSON/Prometheus metrics.
+- **Embedded Middleware:** The `guardaxis` Python package performs local input/output inspection, tool-call inspection and authorization, bounded redacted event buffering, and offline health checks. Events can be delivered to the authenticated `/events` endpoint and stored in the tenant audit chain.
 
 ---
 
@@ -27,7 +28,7 @@ GuardAxis separates **local deterministic enforcement** from **centralized secur
 
 ```mermaid
 flowchart LR
-    App["AI Application / Agent"] --> MW["GuardAxis Middleware SDK (Planned)"]
+    App["AI Application / Agent"] --> MW["GuardAxis Middleware SDK"]
     MW -->|Local Policy & Signal Check| Decision["ALLOW / BLOCK / FLAG / REQUIRE_REVIEW"]
     MW -->|Async Security Events| API["GuardAxis Platform API (FastAPI)"]
     API --> Pipe["Detection & Guardrail Pipeline"]
@@ -54,10 +55,14 @@ flowchart LR
 - **Security & Identity Foundation (Phases 0.1–1.1.3):** Reconstructed `config/settings.py`, `config/rules.yaml`, `config/signals.yaml`, Alembic migration chain (`0001_baseline_schema` → `0002_phase1_1_auth_hardening`), Argon2id passwords, human/machine principal separation, SHA-256 session tokens, fail-closed Redis error handling, constant-time API-key checks, and last-admin serialization (`pg_advisory_xact_lock` for multi-worker PostgreSQL; process-local `asyncio.Lock` for single-process SQLite only).
 - **Operator Console:** React + Redux Toolkit + Tailwind CSS frontend (`frontend/`) with login, alert list, conversation viewer, analyst decision panel, metrics dashboard, and compliance export controls.
 
+### Current backend completion
+- **Middleware vertical slice:** The `guardaxis` package now provides local `inspect_input`, `inspect_output`, `inspect_tool_call`, `authorize_action`, `emit_event`, `emit_event_async`, `flush_events`, and `health` operations. See [docs/SDK.md](docs/SDK.md).
+- **Platform event ingestion:** Authenticated SDK events are persisted through `POST /events` in the tenant-scoped hash-chained audit event ledger.
+
 ### In Progress / Planned (See [docs/PRD.md](docs/PRD.md))
 - **Phase 1.2+:** Granular endpoint-by-endpoint RBAC audit, multi-tenant `Organization` / `Application` isolation, and rules YAML schema validation on admin updates.
-- **Phase 2–3:** Failure Policy Registry, durable dead-letter event queues, and the standalone **GuardAxis Python Middleware SDK** (planned, not yet implemented).
-- **Phase 4–7:** Tool-call inspection, public marketing website, and production readiness hardening.
+- **Phase 2–3:** Failure Policy Registry, durable dead-letter event queues, and the standalone **GuardAxis Python Middleware SDK** (the SDK and event-ingest slice are implemented; see [docs/SDK.md](docs/SDK.md)).
+- **Phase 4–7:** Expanded tool mediation, public marketing website, and production readiness hardening.
 - **Technical Requirements Document (TRD):** Forthcoming (not yet available).
 
 ---
@@ -132,6 +137,7 @@ py -3.11 -m alembic heads
 - **Operations Runbook:** [docs/OPERATIONS.md](docs/OPERATIONS.md)
 - **Troubleshooting Guide:** [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
 - **Demo Script:** [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md)
+- **Python Middleware SDK:** [docs/SDK.md](docs/SDK.md)
 
 ## OpenBao integration release status
 

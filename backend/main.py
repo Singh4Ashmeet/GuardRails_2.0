@@ -42,6 +42,7 @@ from backend.routers.auth import compat_router as auth_compat_router
 from backend.routers.auth import router as auth_router
 from backend.routers.control_plane import router as control_plane_router
 from backend.routers.conversation import router as conversation_router
+from backend.routers.events import router as events_router
 from backend.services.metric_collector import metric_collector
 from backend.services.redis_manager import redis_manager
 from backend.services.siem_forwarder import siem_forwarder
@@ -430,6 +431,7 @@ app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(conversation_router)
 app.include_router(control_plane_router)
+app.include_router(events_router)
 
 app.include_router(analyze_router, prefix="/api")
 app.include_router(alerts_router, prefix="/api")
@@ -439,6 +441,7 @@ app.include_router(auth_compat_router, prefix="/api")
 app.include_router(admin_router, prefix="/api")
 app.include_router(conversation_router, prefix="/api")
 app.include_router(control_plane_router, prefix="/api")
+app.include_router(events_router, prefix="/api")
 
 
 _FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
