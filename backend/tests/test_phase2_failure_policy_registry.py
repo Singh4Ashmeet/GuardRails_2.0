@@ -351,3 +351,147 @@ async def test_storage_failure_never_reports_durable_activation():
     assert result.durable is False
     assert result.reason == "storage_unavailable"
     assert registry.snapshot().version == 0
+
+
+def _bundle_with_key(private_key, *, key_id: str, bundle_id: str, version: int, expires=None):
+    bundle = {
+        "bundle_id": bundle_id,
+        "schema_version": "1.0",
+        "failure_policy_version": version,
+        "expires_at": (expires or datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
+        "rules": {
+            "redis_session_store": {"mode": "FAIL_CLOSED", "http_status": 503},
+            "siem_forwarder": {"mode": "BUFFER_AND_RETRY", "max_buffer": 50 * version},
+        },
+        "key_id": key_id,
+        "signature_alg": "Ed25519",
+    }
+    bundle["signature_b64"] = base64.urlsafe_b64encode(
+        private_key.sign(canonical_failure_policy_payload(bundle))
+    ).decode("ascii")
+    return bundle
+
+
+@pytest.mark.asyncio
+async def test_lkg_pointer_progression_v1_v2_v3_and_recovery_semantics(tmp_path: Path):
+    """Covers A, B, C, D, and E: LKG pointer preservation and fallback recovery."""
+    db_path = tmp_path / "lkg_semantics.sqlite3"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path.as_posix()}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    k1 = Ed25519PrivateKey.generate()
+    k2 = Ed25519PrivateKey.generate()
+    trusted = {
+        "k1": k1.public_key().public_bytes_raw(),
+        "k2": k2.public_key().public_bytes_raw(),
+    }
+
+    try:
+        reg = DurableFailurePolicyRegistry(session_factory, trusted, audit_events=False)
+
+        # A. Register v1, then v2 -> active=v2, lkg=v1
+        b1 = _bundle_with_key(k1, key_id="k1", bundle_id="b-v1", version=1)
+        b2 = _bundle_with_key(k2, key_id="k2", bundle_id="b-v2", version=2)
+        assert (await reg.receive(b1)).activated is True
+        st1 = await reg.state()
+        assert st1["active_bundle_id"] == "b-v1"
+        assert st1["lkg_bundle_id"] == "b-v1"
+        assert st1["active_version"] == 1
+        assert st1["lkg_version"] == 1
+
+        assert (await reg.receive(b2)).activated is True
+        st2 = await reg.state()
+        assert st2["active_bundle_id"] == "b-v2"
+        assert st2["lkg_bundle_id"] == "b-v1"
+        assert st2["active_version"] == 2
+        assert st2["lkg_version"] == 1
+        assert st2["highest_accepted_version"] == 2
+
+        # B. Restart with v2's key (k2) revoked -> recovers v1 as fallback, highest_accepted_version stays 2
+        reg_revoked = DurableFailurePolicyRegistry(
+            session_factory, trusted, revoked_keys={"k2"}, audit_events=False
+        )
+        rec_b = await reg_revoked.recover()
+        assert rec_b.recovered is True
+        assert rec_b.used_fallback is True
+        assert rec_b.active_version == 1
+        assert reg_revoked.snapshot().version == 1
+        st_b = await reg_revoked.state()
+        assert st_b["active_bundle_id"] == "b-v1"
+        assert st_b["active_version"] == 1
+        assert st_b["highest_accepted_version"] == 2
+
+        # D. Register v3 (restore clean state with v1->v2->v3) -> active=v3, lkg=v2
+        reg_clean = DurableFailurePolicyRegistry(session_factory, trusted, audit_events=False)
+        b2_re = _bundle_with_key(k2, key_id="k2", bundle_id="b-v2-re", version=3)
+        b3 = _bundle_with_key(k1, key_id="k1", bundle_id="b-v3", version=4)
+        assert (await reg_clean.receive(b2_re)).activated is True
+        assert (await reg_clean.receive(b3)).activated is True
+        st_d = await reg_clean.state()
+        assert st_d["active_bundle_id"] == "b-v3"
+        assert st_d["lkg_bundle_id"] == "b-v2-re"
+        assert st_d["active_version"] == 4
+        assert st_d["lkg_version"] == 3
+        assert st_d["highest_accepted_version"] == 4
+
+        # C. Corrupt active v4 in DB -> recover activates valid LKG (v3 / b-v2-re)
+        async with session_factory() as session:
+            async with session.begin():
+                row = await session.get(FailurePolicyBundle, "b-v3")
+                row.bundle_bytes = b"{corrupt"
+        rec_c = await DurableFailurePolicyRegistry(session_factory, trusted, audit_events=False).recover()
+        assert rec_c.recovered is True
+        assert rec_c.used_fallback is True
+        assert rec_c.active_version == 3
+        assert (await reg_clean.state())["highest_accepted_version"] == 4
+
+        # E. Invalid LKG (revoke k2 too) -> baseline remains the fallback
+        reg_e = DurableFailurePolicyRegistry(
+            session_factory, trusted, revoked_keys={"k2"}, audit_events=False
+        )
+        rec_e = await reg_e.recover()
+        assert rec_e.recovered is False
+        assert rec_e.used_fallback is True
+        assert rec_e.active_version == 0
+        assert rec_e.reason == "baseline"
+        assert reg_e.snapshot().version == 0
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_registration_preserves_monotonic_versions(tmp_path: Path):
+    """Covers F: concurrent registrations preserve monotonic version guarantees and LKG."""
+    db_path = tmp_path / "concurrent_reg.sqlite3"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_path.as_posix()}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    priv = Ed25519PrivateKey.generate()
+    trusted = {"test-key": priv.public_key().public_bytes_raw()}
+    reg = DurableFailurePolicyRegistry(session_factory, trusted, audit_events=False)
+    try:
+        b1 = _bundle_with_key(priv, key_id="test-key", bundle_id="c-v1", version=1)
+        b2 = _bundle_with_key(priv, key_id="test-key", bundle_id="c-v2", version=2)
+        b3 = _bundle_with_key(priv, key_id="test-key", bundle_id="c-v3", version=3)
+
+        assert (await reg.receive(b1)).activated is True
+        r3, r2 = await asyncio.gather(reg.receive(b3), reg.receive(b2))
+        st = await reg.state()
+        assert st["highest_accepted_version"] == st["active_version"]
+        if r2.activated and r3.activated:
+            assert st["active_version"] == 3
+            assert st["lkg_version"] == 2
+        elif r3.activated and not r2.activated:
+            assert st["active_version"] == 3
+            assert st["lkg_version"] == 1
+        elif r2.activated and not r3.activated:
+            assert st["active_version"] == 2
+            assert st["lkg_version"] == 1
+        else:
+            pytest.fail(f"Unexpected concurrent results: r2={r2}, r3={r3}")
+    finally:
+        await engine.dispose()

@@ -9,7 +9,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from threading import RLock
 from types import MappingProxyType
 from typing import Any, Callable, Mapping
@@ -32,6 +32,24 @@ class FailurePolicyError(ValueError):
 
 _SUPPORTED_SCHEMA = "1.0"
 _SUPPORTED_SIGNATURE_ALGORITHM = "Ed25519"
+_KEY_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")
+_SUPPORTED_BUNDLE_FIELDS = frozenset(
+    {
+        "bundle_id",
+        "tenant_id",
+        "application_id",
+        "issued_at",
+        "schema_version",
+        "failure_policy_version",
+        "expires_at",
+        "rules",
+        "key_id",
+        "signature_alg",
+        "canonical_sha256",
+        "signature_b64",
+    }
+)
 _SUPPORTED_MODES = frozenset(
     {
         "FAIL_CLOSED",
@@ -172,19 +190,42 @@ def _parse_expiry(raw: Any, now: datetime) -> datetime:
     return expiry
 
 
+def _parse_issued_at(raw: Any, now: datetime, expiry: datetime) -> datetime:
+    if not isinstance(raw, str):
+        raise FailurePolicyError("invalid_issued_at")
+    try:
+        issued = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise FailurePolicyError("invalid_issued_at") from exc
+    if issued.tzinfo is None:
+        raise FailurePolicyError("invalid_issued_at")
+    issued = issued.astimezone(timezone.utc)
+    if issued >= expiry or issued > now + timedelta(minutes=5):
+        raise FailurePolicyError("invalid_issued_at")
+    return issued
+
+
+def _decode_base64url(value: str, *, expected_len: int, error_code: str) -> bytes:
+    if not isinstance(value, str) or not value or not _BASE64URL_RE.fullmatch(value):
+        raise FailurePolicyError(error_code)
+    try:
+        decoded = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    except (ValueError, binascii.Error) as exc:
+        raise FailurePolicyError(error_code) from exc
+    if len(decoded) != expected_len:
+        raise FailurePolicyError(error_code)
+    return decoded
+
+
 def _decode_public_key(value: bytes | str) -> bytes:
     if isinstance(value, bytes):
         decoded = value
-    elif isinstance(value, str):
-        try:
-            decoded = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
-        except (ValueError, binascii.Error) as exc:
-            raise FailurePolicyError("invalid_trust_key") from exc
-    else:
-        raise FailurePolicyError("invalid_trust_key")
-    if len(decoded) != 32:
-        raise FailurePolicyError("invalid_trust_key")
-    return decoded
+        if len(decoded) != 32:
+            raise FailurePolicyError("invalid_trust_key")
+        return decoded
+    if isinstance(value, str):
+        return _decode_base64url(value, expected_len=32, error_code="invalid_trust_key")
+    raise FailurePolicyError("invalid_trust_key")
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,7 +282,11 @@ class FailurePolicyRegistry:
         revoked_keys: set[str] | frozenset[str] = frozenset(),
         on_fallback: Callable[[str], None] | None = None,
     ) -> None:
-        self._trusted_keys = {key: _decode_public_key(value) for key, value in trusted_keys.items()}
+        self._trusted_keys: dict[str, bytes] = {}
+        for key, value in trusted_keys.items():
+            if not isinstance(key, str) or not _KEY_ID_RE.fullmatch(key):
+                raise FailurePolicyError("invalid_key_id")
+            self._trusted_keys[key] = _decode_public_key(value)
         self._revoked_keys = frozenset(revoked_keys)
         self._on_fallback = on_fallback
         self._lock = RLock()
@@ -269,10 +314,13 @@ class FailurePolicyRegistry:
     def _validate_bundle(self, bundle: Mapping[str, Any], now: datetime) -> FailurePolicySnapshot:
         if not isinstance(bundle, Mapping) or bundle.get("schema_version") != _SUPPORTED_SCHEMA:
             raise FailurePolicyError("unknown_schema")
+        unknown_fields = set(bundle.keys()) - _SUPPORTED_BUNDLE_FIELDS
+        if unknown_fields:
+            raise FailurePolicyError("unsupported_bundle_field")
         if bundle.get("signature_alg") != _SUPPORTED_SIGNATURE_ALGORITHM:
             raise FailurePolicyError("unsupported_signature_algorithm")
         key_id = bundle.get("key_id")
-        if not isinstance(key_id, str) or not key_id:
+        if not isinstance(key_id, str) or not _KEY_ID_RE.fullmatch(key_id):
             raise FailurePolicyError("missing_key_id")
         if key_id in self._revoked_keys or key_id not in self._trusted_keys:
             raise FailurePolicyError("untrusted_key")
@@ -280,6 +328,8 @@ class FailurePolicyRegistry:
         if isinstance(version, bool) or not isinstance(version, int) or version < 1:
             raise FailurePolicyError("invalid_version")
         expiry = _parse_expiry(bundle.get("expires_at"), now)
+        if "issued_at" in bundle and bundle["issued_at"] is not None:
+            _parse_issued_at(bundle["issued_at"], now, expiry)
         rules = bundle.get("rules")
         if not isinstance(rules, Mapping) or not rules:
             raise FailurePolicyError("invalid_rules")
@@ -296,12 +346,16 @@ class FailurePolicyRegistry:
         if not isinstance(signature_b64, str):
             raise FailurePolicyError("missing_signature")
         try:
-            signature = base64.urlsafe_b64decode(signature_b64 + "=" * (-len(signature_b64) % 4))
+            signature = _decode_base64url(
+                signature_b64,
+                expected_len=64,
+                error_code="invalid_signature",
+            )
             Ed25519PublicKey.from_public_bytes(self._trusted_keys[key_id]).verify(
                 signature,
                 _canonical_payload(bundle),
             )
-        except (ValueError, binascii.Error, InvalidSignature) as exc:
+        except (ValueError, binascii.Error, InvalidSignature, FailurePolicyError) as exc:
             raise FailurePolicyError("invalid_signature") from exc
 
         declared_digest = bundle.get("canonical_sha256")
@@ -383,6 +437,7 @@ class DurableFailurePolicyRegistry:
         # Control-plane receivers retain the locking and audit-write behavior.
         self._read_only = read_only
         self._audit_events = audit_events
+        self._write_lock = asyncio.Lock()
 
     @property
     def baseline_rules(self):
@@ -416,11 +471,11 @@ class DurableFailurePolicyRegistry:
             highest_accepted_version=0,
             updated_at=datetime.now(timezone.utc),
         )
-        session.add(state)
         try:
-            await session.flush()
+            async with session.begin_nested():
+                session.add(state)
+                await session.flush()
         except IntegrityError:
-            await session.rollback()
             state = (
                 await session.execute(
                     select(FailurePolicyState)
@@ -480,14 +535,20 @@ class DurableFailurePolicyRegistry:
     @staticmethod
     def _metadata_matches(record: FailurePolicyBundle, bundle: Mapping[str, Any], raw: bytes) -> bool:
         try:
+            raw_exp = bundle.get("expires_at")
+            if not isinstance(raw_exp, str):
+                return False
+            parsed_exp = datetime.fromisoformat(raw_exp.replace("Z", "+00:00"))
+            if parsed_exp.tzinfo is None:
+                return False
             return (
                 record.bundle_digest == hashlib.sha256(raw).hexdigest()
                 and record.bundle_id == _bundle_id(bundle, raw)
                 and record.failure_policy_version == bundle.get("failure_policy_version")
                 and record.key_id == bundle.get("key_id")
-                and record.expires_at == _parse_expiry(bundle.get("expires_at"), datetime.now(timezone.utc)).isoformat()
+                and record.expires_at == parsed_exp.astimezone(timezone.utc).isoformat()
             )
-        except FailurePolicyError:
+        except (FailurePolicyError, ValueError):
             return False
 
     async def receive(
@@ -518,7 +579,7 @@ class DurableFailurePolicyRegistry:
             return ActivationResult(False, True, fallback.version, str(exc), False)
 
         try:
-            async with self._session_factory() as session:
+            async with self._write_lock, self._session_factory() as session:
                 async with session.begin():
                     state = await self._ensure_state(session)
                     existing = await session.get(FailurePolicyBundle, bundle_id, with_for_update=True)
@@ -559,6 +620,15 @@ class DurableFailurePolicyRegistry:
                             verified_at=datetime.now(timezone.utc),
                         )
                         session.add(existing)
+                    elif existing.verification_status in {"verified", "activated", "superseded"}:
+                        await self._audit(
+                            session,
+                            "failure_policy_rejected",
+                            bundle_id=bundle_id,
+                            reason="immutable_bundle_conflict",
+                            source=source,
+                        )
+                        return ActivationResult(False, True, state.active_version, "immutable_bundle_conflict", False)
                     else:
                         existing.bundle_bytes = raw
                         existing.bundle_digest = hashlib.sha256(raw).hexdigest()
@@ -569,21 +639,26 @@ class DurableFailurePolicyRegistry:
                         existing.verification_reason = None
                         existing.verified_at = datetime.now(timezone.utc)
                     await session.flush()
-                    if state.active_bundle_id and state.active_bundle_id != bundle_id:
+                    previous_active_id = state.active_bundle_id
+                    previous_active_version = state.active_version
+                    if previous_active_id and previous_active_id != bundle_id:
                         previous = await session.get(
                             FailurePolicyBundle,
-                            state.active_bundle_id,
+                            previous_active_id,
                             with_for_update=True,
                         )
                         if previous is not None and previous.verification_status == "activated":
                             previous.verification_status = "superseded"
+                        state.lkg_bundle_id = previous_active_id
+                        state.lkg_version = previous_active_version
+                    elif previous_active_id is None:
+                        state.lkg_bundle_id = bundle_id
+                        state.lkg_version = candidate.version
                     existing.verification_status = "activated"
                     existing.activated_at = datetime.now(timezone.utc)
                     state.active_bundle_id = bundle_id
-                    state.lkg_bundle_id = bundle_id
                     state.active_version = candidate.version
-                    state.lkg_version = candidate.version
-                    state.highest_accepted_version = candidate.version
+                    state.highest_accepted_version = max(state.highest_accepted_version, candidate.version)
                     state.updated_at = datetime.now(timezone.utc)
                     await self._audit(
                         session,

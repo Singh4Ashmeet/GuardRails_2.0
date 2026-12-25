@@ -48,7 +48,12 @@ class RedisManager:
         self._failure_policy_registry = None
         if redis_asyncio is not None and redis_dsn and redis_dsn.strip():
             try:
-                self._client = redis_asyncio.from_url(redis_dsn, decode_responses=True)
+                self._client = redis_asyncio.from_url(
+                    redis_dsn,
+                    decode_responses=True,
+                    socket_connect_timeout=2.0,
+                    socket_timeout=2.0,
+                )
             except Exception:
                 self._client = None
 

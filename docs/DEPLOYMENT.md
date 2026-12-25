@@ -139,3 +139,12 @@ Release status: the workflow provisions disposable PostgreSQL 16 databases; live
 validation, and mandatory dependency checks succeed; otherwise it returns
 HTTP 503 with a safe dependency-state summary. Checks are bounded and cached,
 and readiness is withdrawn during shutdown.
+
+## Failure Policy Initialization
+
+Non-local deployments require at least one signed Failure Policy bundle
+registered in PostgreSQL (`failure_policy_bundles` / `failure_policy_state`)
+before `/health/ready` reports `200` (`ready`). See
+[FAILURE_POLICY_RUNBOOK.md](FAILURE_POLICY_RUNBOOK.md) for the offline Ed25519
+`keygen`, `sign`, `guardaxis_control_plane` `register`, key rotation,
+revocation, and LKG recovery procedures.
