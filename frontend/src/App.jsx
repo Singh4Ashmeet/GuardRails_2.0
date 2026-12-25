@@ -22,6 +22,25 @@ const AdminPanel = lazy(() => import("./components/AdminPanel"));
 const ComplianceExport = lazy(() => import("./components/ComplianceExport"));
 const MetricsDashboard = lazy(() => import("./components/MetricsDashboard"));
 
+function SecurityMark() {
+  return (
+    <span className="security-mark" aria-hidden="true">
+      <span />
+      <span />
+      <span />
+    </span>
+  );
+}
+
+function LiveIndicator({ label = "Systems nominal" }) {
+  return (
+    <span className="live-indicator">
+      <span className="live-dot" />
+      {label}
+    </span>
+  );
+}
+
 function LoginCard({ onLogin, loading, error }) {
   const [organizationSlug, setOrganizationSlug] = useState("guardaxis");
   const [email, setEmail] = useState("");
@@ -29,56 +48,77 @@ function LoginCard({ onLogin, loading, error }) {
   const [name, setName] = useState("");
 
   return (
-    <main className="flex min-h-screen items-center justify-center px-6">
-      <section className="panel w-full max-w-xl p-8">
-        <p className="text-xs uppercase tracking-[0.22em] text-slate-400">GuardAxis</p>
-        <h1 className="mt-2 text-4xl font-semibold text-white">Operator Console</h1>
-        <p className="mt-3 text-sm text-slate-300">
-          Analyst triage, live escalations, and compliance review in one place.
-        </p>
-        <div className="mt-6 grid gap-4">
-          <label className="text-sm text-slate-300">
-            Organization
-            <input
-              className="focus-ring mt-2 w-full rounded-3xl border border-white/10 bg-slate-950/70 px-4 py-3"
-              value={organizationSlug}
-              onChange={(event) => setOrganizationSlug(event.target.value)}
-              placeholder="guardaxis"
-            />
-          </label>
-          <label className="text-sm text-slate-300">
-            Email
-            <input
-              className="focus-ring mt-2 w-full rounded-3xl border border-white/10 bg-slate-950/70 px-4 py-3"
-              value={email}
-              onChange={(event) => setEmail(event.target.value)}
-            />
-          </label>
-          <label className="text-sm text-slate-300">
-            Password
-            <input
-              type="password"
-              className="focus-ring mt-2 w-full rounded-3xl border border-white/10 bg-slate-950/70 px-4 py-3"
-              value={password}
-              onChange={(event) => setPassword(event.target.value)}
-            />
-          </label>
-          <label className="text-sm text-slate-300">
-            Display Name
-            <input
-              className="focus-ring mt-2 w-full rounded-3xl border border-white/10 bg-slate-950/70 px-4 py-3"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-            />
-          </label>
-          <button
-            type="button"
-            className="focus-ring rounded-3xl bg-blue-500 px-4 py-3 font-semibold text-white"
-            onClick={() => onLogin(organizationSlug, email, password, name)}
-          >
-            {loading ? "Signing In..." : "Sign In"}
-          </button>
-          {error && <p className="text-sm text-red-300">{error}</p>}
+    <main className="login-page">
+      <section className="login-story">
+        <div className="login-story-top">
+          <div className="brand-lockup">
+            <SecurityMark />
+            <div>
+              <span className="brand-name">GuardAxis</span>
+              <span className="brand-kicker">Security control plane</span>
+            </div>
+          </div>
+          <LiveIndicator label="Production environment" />
+        </div>
+        <div className="login-story-copy">
+          <p className="eyebrow">Operator surface / 01</p>
+          <h1>Make every risky conversation visible.</h1>
+          <p>
+            A focused command center for triage, policy decisions, and evidence-led review across your AI estate.
+          </p>
+        </div>
+        <div className="story-stat-grid">
+          <div><strong>24/7</strong><span>signal coverage</span></div>
+          <div><strong>Fail closed</strong><span>by default</span></div>
+          <div><strong>Traceable</strong><span>every decision</span></div>
+        </div>
+      </section>
+
+      <section className="login-panel-wrap">
+        <div className="login-panel">
+          <div className="login-heading">
+            <p className="eyebrow">Authorized access</p>
+            <h2>Welcome back.</h2>
+            <p>Sign in to continue to your operator workspace.</p>
+          </div>
+          <div className="login-form">
+            <label>
+              Organization
+              <input
+                className="focus-ring"
+                value={organizationSlug}
+                onChange={(event) => setOrganizationSlug(event.target.value)}
+                placeholder="guardaxis"
+              />
+            </label>
+            <label>
+              Email
+              <input className="focus-ring" value={email} onChange={(event) => setEmail(event.target.value)} />
+            </label>
+            <label>
+              Password
+              <input
+                type="password"
+                className="focus-ring"
+                value={password}
+                onChange={(event) => setPassword(event.target.value)}
+              />
+            </label>
+            <label>
+              Display name <span className="optional">optional</span>
+              <input className="focus-ring" value={name} onChange={(event) => setName(event.target.value)} />
+            </label>
+            <button
+              type="button"
+              className="focus-ring login-submit"
+              onClick={() => onLogin(organizationSlug, email, password, name)}
+            >
+              {loading ? "Authenticating" : "Enter workspace"}
+              <span aria-hidden="true">↗</span>
+            </button>
+            {error && <p className="form-error">{error}</p>}
+          </div>
+          <p className="login-footnote">Access is provisioned by your GuardAxis administrator.</p>
         </div>
       </section>
     </main>
@@ -158,23 +198,41 @@ export default function App() {
   }
 
   return (
-    <main className="min-h-screen px-4 py-4 lg:px-6">
-      <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-3xl border border-white/10 bg-slate-950/50 px-5 py-4">
-        <div>
-          <p className="text-xs uppercase tracking-[0.22em] text-slate-400">Day 3 Pilot Console</p>
-          <h1 className="text-2xl font-semibold text-white">GuardAxis Enterprise Operator View</h1>
+    <main className="app-shell">
+      <header className="topbar">
+        <div className="brand-lockup">
+          <SecurityMark />
+          <div>
+            <span className="brand-name">GuardAxis</span>
+            <span className="brand-kicker">Operator console</span>
+          </div>
         </div>
-        <div className="flex items-center gap-3">
-          <button type="button" className="focus-ring rounded-full border border-white/10 px-4 py-2 text-sm text-slate-200" onClick={() => dispatch(toggleTheme())}>
-            {theme === "dark" ? "Light Mode" : "Dark Mode"}
+        <div className="topbar-center">
+          <span className="topbar-label">Workspace</span>
+          <span className="topbar-value">{user?.organization_slug || "guardaxis"}</span>
+        </div>
+        <div className="topbar-actions">
+          <LiveIndicator />
+          <button type="button" className="icon-button focus-ring" onClick={() => dispatch(toggleTheme())} aria-label="Toggle theme">
+            {theme === "dark" ? "☼" : "◐"}
           </button>
-          <button type="button" className="focus-ring rounded-full bg-white px-4 py-2 text-sm font-semibold text-slate-950" onClick={logout}>
-            Sign Out
-          </button>
+          <button type="button" className="signout-button focus-ring" onClick={logout}>Sign out</button>
+        </div>
+      </header>
+
+      <div className="workspace-bar">
+        <div>
+          <p className="eyebrow">Security operations / overview</p>
+          <h1>Operator workspace</h1>
+        </div>
+        <div className="workspace-meta">
+          <span>Role <strong>{user?.roles?.[0] || "OPERATOR"}</strong></span>
+          <span className="meta-divider" />
+          <span>Live stream <strong>{streamStatus}</strong></span>
         </div>
       </div>
 
-      <div className="grid gap-4 xl:grid-cols-[1.1fr,1.3fr,0.95fr]">
+      <div className="workspace-grid grid gap-4 xl:grid-cols-[1.1fr,1.3fr,0.95fr]">
         <div className="grid gap-4">
           <AlertList alerts={alerts} onSelect={loadCaseSummary} streamStatus={streamStatus} />
           <AssignmentQueue assignments={assignedConversations} onSelect={loadCaseSummary} />

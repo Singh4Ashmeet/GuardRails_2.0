@@ -1,7 +1,11 @@
 .light {
-  --ga-bg: #f3f7fb;
-  --ga-panel: rgba(255, 255, 255, 0.88);
-  --ga-border: rgba(15, 23, 42, 0.12);
-  --ga-text: #0f172a;
-  --ga-subtle: #475569;
+  color-scheme: light;
+  --ga-bg: #f4f5f0;
+  --ga-panel: #ffffff;
+  --ga-panel-raised: #f7f8f4;
+  --ga-border: #dfe2d9;
+  --ga-text: #171914;
+  --ga-subtle: #687064;
+  --ga-accent: #557d00;
+  --ga-accent-ink: #ffffff;
 }
