@@ -348,7 +348,7 @@ export default function App() {
   }
 
   if (loading) return <div className="app-loading"><BrandLockup kicker="Loading secure session" /><span className="loading-line" /></div>;
-  if (!user && path === "/") return <LandingPage onNavigate={navigate} />;
+  if (path === "/") return <LandingPage onNavigate={navigate} />;
   if (!user) return <LoginCard onLogin={handleLogin} onBack={() => navigate("/")} loading={loading} error={error} />;
   const workspacePath = ROUTE_META[path] ? path : "/workspace";
   const workspaceContent = {
