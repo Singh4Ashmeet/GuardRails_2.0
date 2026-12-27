@@ -3,8 +3,27 @@
 Assessment date: 2026-12-27  
 Repository: `D:\GuardAxis`  
 Production URL: `https://guardrails-2-0.onrender.com/`  
-Assessment mode: read-only; no production writes, migrations, restarts, policy
-changes, credential access, commits, pushes, or deployments were performed.
+Initial assessment mode: read-only. The initial assessment performed no
+production writes, migrations, restarts, policy changes, credential access,
+commits, pushes, or deployments.
+
+## Post-deployment update
+
+The reviewed hardening release was pushed to GitHub and deployed through the
+existing Render web service. The final live deployment is:
+
+- Git commit: `fa7105bfa16525983412dc52414ab74bbfe7b218`
+- Render deployment: `dep-dcog6mi9lscs73csaptg`
+- Deployment status: `live`
+- Deployment window: `2026-12-27T12:23:54Z` to `2026-12-27T12:25:22Z`
+- Health-reported commit: `fa7105bfa16525983412dc52414ab74bbfe7b218`
+- Frontend assets: `index-CYIZ84B_.js`, `index-BBCCOs15.css`,
+  `AdminPanel-BC4-D7ub.js`, `ComplianceExport-DQ8xsSWV.js`,
+  `MetricsDashboard-CKa5cG9Y.js`
+
+The read-only deployment verifier returned HTTP 200 for `/`, `/demo`,
+`/health`, `/api/health`, `/health/ready`, and `/openapi.json`. No
+authenticated or mutating production request was made.
 
 ## Executive summary
 
@@ -28,23 +47,17 @@ Readiness reported PostgreSQL and Redis healthy, while PostgreSQL WAL capacity
 was `degraded` with the documented reason
 `wal_capacity_unverified_operational_only`.
 
-This is not enough to declare production readiness. The deployed commit,
-Render environment-variable presence, service/process topology, managed
-PostgreSQL role/RLS state, Redis security configuration, OpenBao production
-configuration, worker availability, backups, restore evidence, alerting, and
-RPO/RTO are not independently verified. The current worktree also contains
-many tracked modifications and untracked implementation files, so production
-cannot be assumed to match this checkout. The deployed frontend asset names
-(`index-B7al5KJ4.js`, `index-DBY7V0H3.css`) differ from the local generated
-asset names, which is evidence that the deployed build identity has not been
-established against the current checkout.
+The deployment identity and frontend fingerprint are now established. The
+remaining database, Redis, OpenBao, worker, backup, alerting, RPO/RTO, and
+authenticated-flow items below remain externally unverified.
 
 ## Final release decision
 
-**NOT VERIFIED — EXTERNAL ACCESS OR EVIDENCE REQUIRED**
+**DEPLOYED — EXTERNAL VERIFICATION REMAINS**
 
-This decision is based on missing production evidence, not on a demonstrated
-local backend failure.
+The live deployment and public smoke checks passed. This decision preserves
+the unresolved provider and authenticated-flow evidence gaps rather than
+claiming that they were tested.
 
 ## Actual architecture
 
@@ -390,9 +403,10 @@ through Render/Supabase/OpenBao/provider records:
 - No production database, Redis, OpenBao, policy, user, tenant, application, or
   credential was mutated.
 - No production secret or environment-variable value was displayed.
-- No deployment, restart, migration, scale operation, rollback, commit, push,
-  tag, or release was performed.
-- Existing modified and untracked worktree files were preserved.
-- `git diff --check` was run during the preceding hardening pass and the
-  production-readiness assessment made no application-code changes.
+- The initial assessment preserved existing modified and untracked worktree
+  files; four historical backup files and local signing material remain
+  excluded from Git.
+- The verified release was committed as `988bb1e` and `fa7105b`, pushed to
+  `origin/main`, and deployed by Render without a force-push or rollback.
+- `scripts/verify_deployment.py` performed only non-mutating public checks.
 
