@@ -16,8 +16,8 @@ fabricated.
 
 - Production: `https://guardrails-2-0.onrender.com/`
 - Deployed implementation commit: `019abb4cc8629405102cd5ed0454fca3a06625d7`
-- Current deployed commit: `59f3165e9a48612f6c1b898c33f0788d47e65eb1`
-- `/health`: HTTP 200, version `0.3.0`, build commit `59f3165`
+- Current deployed commit: `95fc045e25f5a2f76e17b7d8e0c43f880258fd19`
+- `/health`: HTTP 200, version `0.3.0`, build commit `95fc045`
 - `/health/ready`: HTTP 200, status `ready`, recovered policy state
 - `/developer`: HTTP 200 and serves the current fingerprinted frontend bundle
 - GitHub Actions: all release jobs passed, including the gated Render deploy
@@ -47,6 +47,13 @@ Using the clean installed wheel against the real production URL:
 - invalid inspection and policy errors did not include the credential string;
 - no valid credential was available, so no inspection mutation, event, or
   policy read was attempted with an unauthorized substitute.
+
+## Browser/session access
+
+No active browser session was available for GuardAxis. The available browser
+profiles are documented for unrelated RAG_EVAL work and were not selected or
+used. Selecting one would risk operating in the wrong account, so authenticated
+production mutation checks are **BLOCKED**, not passed.
 
 ## Local security and lifecycle evidence
 

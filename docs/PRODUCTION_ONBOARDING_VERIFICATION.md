@@ -1,24 +1,24 @@
 # Production onboarding verification
 
-Current deployed commit: `59f3165e9a48612f6c1b898c33f0788d47e65eb1`
+Current deployed commit: `95fc045e25f5a2f76f6c1b898c33f0788d47e65eb1`
 
 ## Acceptance matrix
 
 | Step | Result | Evidence |
 |---|---|---|
-| Production commit identity | PASS | `/health` reports `019abb4`; Render deploy is live |
+| Production commit identity | PASS | `/health` reports `95fc045`; Render deploy is live |
 | Production readiness | PASS | `/health/ready` returns HTTP 200 and `ready` |
 | SDK wheel installation outside repository | PASS | Clean venv installed `guardaxis==0.5.0` |
 | Public SDK imports and metadata | PASS | Sync/async clients and version import successfully |
 | Invalid credential rejection | PASS | Real production API returned sanitized `GuardAxisAuthError` |
-| Login with authorized operator | PENDING | No authorized session or credentials available to this run |
-| Developer Workspace navigation | PASS | `/developer` serves the deployed SPA; authenticated interaction pending |
-| Application listing/creation | PENDING | Requires authorized operator session |
-| Credential one-time display/copy | PENDING | Requires newly created dedicated application |
-| Credential replacement/revocation | PENDING | Requires newly created dedicated application |
-| Valid production inspection | PENDING | Requires application credential |
-| Activity/evidence visibility | PENDING | Depends on valid inspection and operator session |
-| Tenant isolation/RBAC production check | PENDING | Requires two authorized tenant contexts or a pre-approved test tenant |
+| Login with authorized operator | BLOCKED | No authorized GuardAxis session is available; unrelated browser profiles were not used |
+| Developer Workspace navigation | PASS | `/developer` serves the deployed SPA; authenticated interaction is BLOCKED |
+| Application listing/creation | BLOCKED | Requires authorized operator session |
+| Credential one-time display/copy | BLOCKED | Requires newly created dedicated application |
+| Credential replacement/revocation | BLOCKED | Requires newly created dedicated application |
+| Valid production inspection | BLOCKED | Requires application credential |
+| Activity/evidence visibility | BLOCKED | Depends on valid inspection and operator session |
+| Tenant isolation/RBAC production check | BLOCKED | Requires two authorized tenant contexts or a pre-approved test tenant |
 
 ## Exact remaining acceptance procedure
 
