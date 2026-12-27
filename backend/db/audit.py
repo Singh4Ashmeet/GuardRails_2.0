@@ -10,7 +10,7 @@ import os
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.core.logging_utils import log_event
@@ -34,6 +34,30 @@ def _compute_content_hash(prev_hash: str, audit_id: str, verdict: str, score: fl
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def verify_legacy_audit_chain(rows: list[AuditLog]) -> tuple[bool, str | None]:
+    """Verify an ordered legacy ``AuditLog`` chain without mutating storage.
+
+    Callers must provide rows ordered oldest-to-newest and filtered to one
+    legacy chain scope: ``(tenant_id, conv_id)``. The legacy table has no
+    sequence column, so scope filtering and ordering remain an explicit query
+    responsibility.
+    """
+    expected_prev = "0" * 64
+    for row in rows:
+        if row.prev_hash != expected_prev:
+            return False, f"prev_hash mismatch on audit {row.audit_id}"
+        expected_hash = _compute_content_hash(
+            row.prev_hash,
+            row.audit_id,
+            row.verdict,
+            row.score,
+        )
+        if row.content_hash != expected_hash:
+            return False, f"content_hash mismatch on audit {row.audit_id}"
+        expected_prev = row.content_hash
+    return True, None
+
+
 def _build_analysis_context(verdict_result: Any) -> dict[str, Any]:
     """Persist the Day 2 explainability fields in one JSON payload."""
     return {
@@ -50,6 +74,8 @@ def _build_analysis_context(verdict_result: Any) -> dict[str, Any]:
         "llm_transport": getattr(verdict_result, "llm_transport", ""),
         "domain_profile": getattr(verdict_result, "domain_profile", ""),
         "policy_version": getattr(verdict_result, "policy_version", ""),
+        "policy_digest": getattr(verdict_result, "policy_digest", ""),
+        "policy_generation": getattr(verdict_result, "policy_generation", None),
         "signal_pack_version": getattr(verdict_result, "signal_pack_version", ""),
         "risk_taxonomy_version": getattr(verdict_result, "risk_taxonomy_version", ""),
         "taxonomy_categories": getattr(verdict_result, "taxonomy_categories", []),
@@ -59,6 +85,8 @@ def _build_analysis_context(verdict_result: Any) -> dict[str, Any]:
         "user_message": getattr(verdict_result, "user_message", ""),
         "user_message_redactions": getattr(verdict_result, "user_message_redactions", []),
         "guardrail_report": getattr(verdict_result, "guardrail_report", {}),
+        "evidence_status": getattr(verdict_result, "evidence_status", "DURABLE"),
+        "failure_category": getattr(verdict_result, "failure_category", ""),
     }
 
 
@@ -76,6 +104,19 @@ async def write_audit_entry(
     audit_id = _generate_audit_id()
 
     async def _persist() -> None:
+        bind = session.get_bind() if hasattr(session, "get_bind") else None
+        if getattr(getattr(bind, "dialect", None), "name", None) == "postgresql":
+            # The legacy chain is partitioned by tenant and conversation. A
+            # transaction-scoped advisory lock serializes workers without
+            # blocking unrelated conversations or tenants.
+            lock_key = f"audit_chain:legacy:{tenant_id or ''}:{request_data.conv_id}"
+            await session.execute(
+                text(
+                    "SELECT pg_catalog.pg_advisory_xact_lock("
+                    "pg_catalog.hashtextextended(:lock_key, 0))"
+                ),
+                {"lock_key": lock_key},
+            )
         stmt = (
             select(AuditLog.content_hash)
             .where(AuditLog.conv_id == request_data.conv_id)

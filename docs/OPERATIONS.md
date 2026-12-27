@@ -35,7 +35,11 @@ DELETE /api/admin/conversations/{conv_id}
 
 ## SIEM
 
-Set `SIEM_ENABLED=true`, `SIEM_SPLUNK_HEC_URL`, and `SIEM_SPLUNK_HEC_TOKEN` to forward events. If delivery fails, events are buffered through Redis or the in-memory fallback queue.
+Set `SIEM_ENABLED=true`, `SIEM_SPLUNK_HEC_URL`, and `SIEM_SPLUNK_HEC_TOKEN` to forward events. Durable application events are written to the PostgreSQL SIEM outbox. The legacy Redis compatibility queue is only allowed to use bounded in-memory buffering in local development; non-local Redis failure is surfaced as unavailable rather than silently losing durability across processes.
+
+Admin user listings and audit exports are explicitly bounded. Audit export timestamps
+must be ISO-8601 values, the end must not precede the start, and a single export
+window cannot exceed 366 days.
 
 ## OpenBao binding operations
 

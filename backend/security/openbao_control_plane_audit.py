@@ -134,7 +134,7 @@ async def _request_authorization_from_broker(
         "ttl_seconds": ttl_seconds,
     }
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
         try:
             response = await client.post(
                 f"{broker_url}/authorization",
@@ -145,14 +145,14 @@ async def _request_authorization_from_broker(
                 },
             )
         except httpx.RequestError as e:
-            raise ControlPlaneBrokerError(f"Authorization broker unavailable: {e}") from e
+            raise ControlPlaneBrokerError("Authorization broker unavailable.") from e
 
         if response.status_code == 401:
-            raise ControlPlaneAuthorizationError(f"Broker rejected session: {response.json().get('detail', 'Unauthorized')}")
+            raise ControlPlaneAuthorizationError("Broker rejected session.")
         elif response.status_code == 422:
-            raise ControlPlaneLifecycleError(f"Broker validation failed: {response.json().get('detail', 'Invalid request')}")
+            raise ControlPlaneLifecycleError("Broker rejected the authorization request.")
         elif response.status_code != 200:
-            raise ControlPlaneBrokerError(f"Broker error ({response.status_code}): {response.text}")
+            raise ControlPlaneBrokerError("Authorization broker returned an error.")
 
         data = response.json()
         return data["nonce"]

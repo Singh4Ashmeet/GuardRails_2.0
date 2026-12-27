@@ -159,6 +159,19 @@ uvicorn backend.main:app --host 0.0.0.0 --port $PORT
 The frontend build is optional locally; without `frontend/dist`, `/` remains a
 404 while the API and health endpoints continue to work.
 
+The service exposes `build_commit` and `frontend_assets` in `/health` and
+`/api/health`. Render-backed deployments populate `build_commit` from the
+non-secret `RENDER_GIT_COMMIT` value; other build systems can set
+`BUILD_COMMIT_SHA`. Use the read-only verifier after a deployment:
+
+```powershell
+python scripts/verify_deployment.py https://guardrails-2-0.onrender.com --expected-commit <commit-sha>
+```
+
+The verifier checks the public shell, demo shell, liveness, readiness, and
+OpenAPI endpoints. It never performs authentication, mutation, migration, or
+destructive recovery actions.
+
 ## Failure Policy Initialization
 
 Non-local deployments require at least one signed Failure Policy bundle

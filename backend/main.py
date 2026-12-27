@@ -11,7 +11,6 @@ import re
 import shlex
 import time
 import uuid
-import base64
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,6 +36,7 @@ from backend.pipeline.llm_classifier import LLMClassifier
 from backend.routers.admin import router as admin_router
 from backend.routers.alerts import router as alerts_router
 from backend.routers.analyze import router as analyze_router
+from backend.routers.analyze import SIGNAL_EXTRACTOR
 from backend.routers.analyst import router as analyst_router
 from backend.routers.auth import compat_router as auth_compat_router
 from backend.routers.auth import router as auth_router
@@ -44,10 +44,14 @@ from backend.routers.control_plane import router as control_plane_router
 from backend.routers.conversation import router as conversation_router
 from backend.routers.events import router as events_router
 from backend.routers.demo import router as demo_router
+from backend.routers.applications import router as applications_router
+from backend.routers.policy import router as policy_router
 from backend.services.metric_collector import metric_collector
 from backend.services.redis_manager import redis_manager
 from backend.services.siem_forwarder import siem_forwarder
 from backend.services.failure_policy_registry import DurableFailurePolicyRegistry, FailurePolicyRegistry
+from backend.services.failure_policy_tooling import parse_trusted_keys_env
+from backend.services.policy_runtime import policy_runtime
 from backend.services.readiness import (
     DependencyHealthManager,
     DependencySpec,
@@ -74,28 +78,29 @@ readiness_manager = DependencyHealthManager(
 )
 
 
-def _policy_trust_configuration() -> tuple[dict[str, bytes], set[str]]:
-    trusted: dict[str, bytes] = {}
-    for entry in settings.FAILURE_POLICY_TRUSTED_KEYS.split(","):
-        item = entry.strip()
-        if not item:
-            continue
-        key_id, separator, encoded = item.partition("=")
-        if not separator or not key_id.strip() or not encoded.strip():
-            raise RuntimeError("Invalid failure-policy trusted-key configuration.")
-        try:
-            decoded = base64.urlsafe_b64decode(encoded.strip() + "=" * (-len(encoded.strip()) % 4))
-        except Exception as exc:
-            raise RuntimeError("Invalid failure-policy trusted-key configuration.") from exc
-        if len(decoded) != 32:
-            raise RuntimeError("Invalid failure-policy trusted-key configuration.")
-        trusted[key_id.strip()] = decoded
+def _policy_trust_configuration() -> tuple[dict[str, object], set[str]]:
+    try:
+        trusted = parse_trusted_keys_env(settings.FAILURE_POLICY_TRUSTED_KEYS)
+    except Exception as exc:
+        raise RuntimeError("Invalid failure-policy trusted-key configuration.") from exc
     revoked = {item.strip() for item in settings.FAILURE_POLICY_REVOKED_KEYS.split(",") if item.strip()}
     return trusted, revoked
 
 
 def _dependency_specs() -> tuple[DependencySpec, ...]:
+    async def check_enforcement_configuration() -> None:
+        snapshot = policy_runtime.snapshot()
+        if (
+            not snapshot.enforcement_available
+            or not snapshot.engine.available
+            or not snapshot.engine.rules
+            or not SIGNAL_EXTRACTOR.available
+            or not SIGNAL_EXTRACTOR.signals
+        ):
+            raise RuntimeError("enforcement_configuration_unavailable")
+
     specs = [
+        DependencySpec("enforcement_config", "enforcement", True, check_enforcement_configuration),
         DependencySpec("postgresql", "postgresql", True, lambda: check_sqlalchemy(async_session_factory)),
         DependencySpec("postgresql_wal", "postgresql", True, lambda: check_postgresql_wal(async_session_factory)),
     ]
@@ -434,6 +439,8 @@ app.include_router(conversation_router)
 app.include_router(control_plane_router)
 app.include_router(events_router)
 app.include_router(demo_router)
+app.include_router(applications_router)
+app.include_router(policy_router)
 
 app.include_router(analyze_router, prefix="/api")
 app.include_router(alerts_router, prefix="/api")
@@ -445,10 +452,17 @@ app.include_router(conversation_router, prefix="/api")
 app.include_router(control_plane_router, prefix="/api")
 app.include_router(events_router, prefix="/api")
 app.include_router(demo_router, prefix="/api")
+app.include_router(applications_router, prefix="/api")
+app.include_router(policy_router, prefix="/api")
 
 
 _FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
 _FRONTEND_ASSETS = _FRONTEND_DIST / "assets"
+_FRONTEND_ASSET_NAMES = (
+    tuple(sorted(path.name for path in _FRONTEND_ASSETS.iterdir() if path.is_file()))
+    if _FRONTEND_ASSETS.is_dir()
+    else ()
+)
 if _FRONTEND_ASSETS.is_dir() and (_FRONTEND_DIST / "index.html").is_file():
     # The API service can serve the production console when Render builds the
     # frontend bundle in the same service. API routes remain registered above.
@@ -513,6 +527,8 @@ async def health_check():
         "status": "ok",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "version": settings.APP_VERSION,
+        "build_commit": settings.build_commit,
+        "frontend_assets": list(_FRONTEND_ASSET_NAMES),
     }
 
 

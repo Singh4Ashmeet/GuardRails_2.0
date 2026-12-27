@@ -162,6 +162,18 @@ async def append_tenant_audit_event(
         raise ValueError("tenant_id is required for tenant-scoped AuditEvent.")
     safe_details = dict(details or {})
 
+    bind = db.get_bind()
+    if getattr(getattr(bind, "dialect", None), "name", None) == "postgresql":
+        # Tenant chains are independent. Serialize only this tenant's head
+        # within the current transaction, matching the platform append path.
+        await db.execute(
+            text(
+                "SELECT pg_catalog.pg_advisory_xact_lock("
+                "pg_catalog.hashtextextended(:lock_key, 0))"
+            ),
+            {"lock_key": f"audit_chain:tenant:{tenant_id}"},
+        )
+
     stmt = (
         select(AuditEvent.content_hash, AuditEvent.chain_seq)
         .where(AuditEvent.audit_scope == "tenant")

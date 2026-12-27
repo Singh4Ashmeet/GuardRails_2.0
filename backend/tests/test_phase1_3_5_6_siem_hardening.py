@@ -448,6 +448,10 @@ def test_siem_worker_subprocess_lifecycle_and_db_recovery(tmp_path, monkeypatch)
     env["SIEM_SYSLOG_HOST"] = ""
     env["SIEM_POLL_INTERVAL_SECONDS"] = "0.2"
     env["REDIS_DSN"] = ""
+    # The test settings object creates an ephemeral encryption secret when
+    # none is supplied. A subprocess must receive the same secret as the
+    # parent so it can open the durable outbox payload.
+    env["SIEM_OUTBOX_ENCRYPTION_SECRET"] = settings.SIEM_OUTBOX_ENCRYPTION_SECRET
 
     worker_log_path = tmp_path / "siem_worker.log"
     worker_log_handle = worker_log_path.open("w+", encoding="utf-8")

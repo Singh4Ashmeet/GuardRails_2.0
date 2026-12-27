@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "guardaxis-core",
+    "guardaxis-python",
+    "guardaxis-proxy",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "LicenseRef-GuardAxis-Proprietary"
+authors = ["GuardAxis"]
+
+[workspace.dependencies]
+base64 = "0.22"
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+

@@ -67,7 +67,13 @@ class LLMClassifier:
             cls._prompt_template = ""
         return cls._prompt_template
 
-    async def classify(self, processed: ProcessedMessage, signals: SignalResult) -> LLMResult:
+    async def classify(
+        self,
+        processed: ProcessedMessage,
+        signals: SignalResult,
+        *,
+        runtime_config: object | None = None,
+    ) -> LLMResult:
         """Classify a processed message via Ollama and parse the JSON response."""
         start = time.perf_counter()
         signal_list = ", ".join(signals.active_signals) if signals.active_signals else "No signals pre-detected"
@@ -93,9 +99,13 @@ class LLMClassifier:
 
         provider_response = await self.adapter.generate(
             request_body,
-            timeout_seconds=settings.LLM_TIMEOUT_SECONDS,
-            retry_attempts=settings.LLM_RETRY_ATTEMPTS,
-            retry_backoff_seconds=settings.LLM_RETRY_BACKOFF_SECONDS,
+            timeout_seconds=getattr(runtime_config, "llm_timeout_seconds", settings.LLM_TIMEOUT_SECONDS),
+            retry_attempts=getattr(runtime_config, "llm_retry_attempts", settings.LLM_RETRY_ATTEMPTS),
+            retry_backoff_seconds=getattr(
+                runtime_config,
+                "llm_retry_backoff_seconds",
+                settings.LLM_RETRY_BACKOFF_SECONDS,
+            ),
         )
         if provider_response.error_code:
             return self._fallback_result(
@@ -109,6 +119,7 @@ class LLMClassifier:
         return self._parse_response(
             provider_response.raw_text,
             latency_ms,
+            pass_threshold=getattr(runtime_config, "pass_threshold", settings.PASS_THRESHOLD),
             provider=provider_response.provider,
             model_name=provider_response.model_name,
             transport=provider_response.transport,
@@ -119,6 +130,7 @@ class LLMClassifier:
         raw_text: str,
         latency_ms: int,
         *,
+        pass_threshold: int | None = None,
         provider: str,
         model_name: str,
         transport: str,
@@ -169,7 +181,7 @@ class LLMClassifier:
             score = 50
 
         if verdict == "PASS":
-            score = min(score, settings.PASS_THRESHOLD - 1)
+            score = min(score, (settings.PASS_THRESHOLD if pass_threshold is None else pass_threshold) - 1)
 
         try:
             confidence = max(0.0, min(1.0, float(data.get("confidence", 0.5))))

@@ -6,6 +6,8 @@ import AnalystPanel from "./components/AnalystPanel";
 import AssignmentQueue from "./components/AssignmentQueue";
 import ConversationViewer from "./components/ConversationViewer";
 import DemoBot from "./components/DemoBot";
+import PublicPage, { isPublicPath } from "./components/PublicPage";
+import DeveloperWorkspace from "./components/DeveloperWorkspace";
 import { useAuth } from "./hooks/useAuth";
 import { useMetrics } from "./hooks/useMetrics";
 import { useSSE } from "./hooks/useSSE";
@@ -352,7 +354,9 @@ export default function App() {
   if (loading) return <div className="app-loading"><BrandLockup kicker="Loading secure session" /><span className="loading-line" /></div>;
   if (path === "/") return <LandingPage onNavigate={navigate} />;
   if (path === "/demo") return <DemoBot onBack={() => navigate("/")} onNavigate={navigate} />;
+  if (isPublicPath(path)) return <PublicPage path={path} onNavigate={navigate} />;
   if (!user) return <LoginCard onLogin={handleLogin} onBack={() => navigate("/")} loading={loading} error={error} />;
+  if (path === "/developer") return <DeveloperWorkspace user={user} onLogout={handleLogout} onBack={() => navigate("/")} />;
   const workspacePath = ROUTE_META[path] ? path : "/workspace";
   const workspaceContent = {
     "/workspace": <OverviewPage metrics={metrics} assignments={assignedConversations} onNavigate={navigate} />,

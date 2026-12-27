@@ -1,0 +1,285 @@
+"""Tenant-scoped application and machine credential lifecycle APIs."""
+from __future__ import annotations
+
+import re
+import secrets
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from backend.db.audit_events import append_tenant_audit_event
+from backend.db.database import get_tenant_db
+from backend.db.models import Application, ApplicationApiKey
+from backend.middleware.auth import require_operator_identity
+from backend.middleware.rbac import RoleContext
+from backend.security.auth import hash_api_key
+
+router = APIRouter(prefix="/applications", tags=["applications"])
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$|^[a-z0-9]{1,2}$")
+
+
+class ApplicationCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=255)
+    slug: str = Field(..., min_length=2, max_length=64)
+
+    @field_validator("name")
+    @classmethod
+    def normalize_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("name must not be empty")
+        return normalized
+
+    @field_validator("slug")
+    @classmethod
+    def normalize_slug(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not _SLUG_RE.fullmatch(normalized):
+            raise ValueError("slug must contain lowercase letters, numbers, and hyphens")
+        return normalized
+
+
+class ApplicationUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    status: str | None = Field(default=None, pattern="^(active|suspended)$")
+
+    @field_validator("name")
+    @classmethod
+    def normalize_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("name must not be empty")
+        return normalized
+
+
+class CredentialCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=128)
+    expires_at: datetime | None = None
+
+    @field_validator("name")
+    @classmethod
+    def normalize_name(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("credential name must not be empty")
+        return normalized
+
+
+async def require_application_admin(
+    identity: RoleContext = Depends(require_operator_identity),
+) -> RoleContext:
+    if identity.principal_type != "human" or not identity.has_any_role("ADMIN"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="ADMIN role is required.")
+    if not identity.tenant_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Tenant context is required.")
+    return identity
+
+
+def _serialize_application(application: Application, *, credential_count: int = 0) -> dict[str, object]:
+    return {
+        "id": application.id,
+        "tenant_id": application.tenant_id,
+        "name": application.name,
+        "slug": application.slug,
+        "status": application.status,
+        "credential_count": credential_count,
+        "created_at": application.created_at.isoformat() if application.created_at else None,
+        "updated_at": application.updated_at.isoformat() if application.updated_at else None,
+    }
+
+
+async def _audit(db: AsyncSession, actor: RoleContext, event_type: str, details: dict[str, object]) -> None:
+    await append_tenant_audit_event(
+        db,
+        tenant_id=actor.tenant_id or "",
+        event_type=event_type,
+        analyst_id=actor.analyst_id,
+        conversation_id=None,
+        details=details,
+    )
+
+
+@router.get("")
+async def list_applications(
+    actor: RoleContext = Depends(require_operator_identity),
+    db: AsyncSession = Depends(get_tenant_db),
+) -> list[dict[str, object]]:
+    if not actor.tenant_id:
+        raise HTTPException(status_code=403, detail="Tenant context is required.")
+    applications = list(
+        (await db.execute(select(Application).where(Application.tenant_id == actor.tenant_id).order_by(Application.name.asc())))
+        .scalars()
+        .all()
+    )
+    counts = dict(
+        (await db.execute(
+            select(ApplicationApiKey.application_id, func.count(ApplicationApiKey.id))
+            .where(ApplicationApiKey.tenant_id == actor.tenant_id)
+            .where(ApplicationApiKey.is_active.is_(True))
+            .group_by(ApplicationApiKey.application_id)
+        )).all()
+    )
+    return [_serialize_application(application, credential_count=int(counts.get(application.id, 0))) for application in applications]
+
+
+@router.post("", status_code=status.HTTP_201_CREATED)
+async def create_application(
+    payload: ApplicationCreateRequest,
+    actor: RoleContext = Depends(require_application_admin),
+    db: AsyncSession = Depends(get_tenant_db),
+) -> dict[str, object]:
+    existing = (
+        await db.execute(
+            select(Application.id)
+            .where(Application.tenant_id == actor.tenant_id)
+            .where(Application.slug == payload.slug)
+        )
+    ).scalar_one_or_none()
+    if existing:
+        raise HTTPException(status_code=409, detail="Application slug already exists.")
+    application = Application(
+        tenant_id=actor.tenant_id,
+        name=payload.name,
+        slug=payload.slug,
+        status="active",
+    )
+    db.add(application)
+    await db.flush()
+    await _audit(db, actor, "application_registered", {"application_id": application.id, "slug": application.slug})
+    await db.commit()
+    return _serialize_application(application)
+
+
+@router.get("/{application_id}")
+async def get_application(
+    application_id: str,
+    actor: RoleContext = Depends(require_operator_identity),
+    db: AsyncSession = Depends(get_tenant_db),
+) -> dict[str, object]:
+    application = (
+        await db.execute(
+            select(Application)
+            .where(Application.id == application_id)
+            .where(Application.tenant_id == actor.tenant_id)
+        )
+    ).scalar_one_or_none()
+    if application is None:
+        raise HTTPException(status_code=404, detail="Application not found.")
+    count = (
+        await db.execute(
+            select(func.count(ApplicationApiKey.id))
+            .where(ApplicationApiKey.application_id == application.id)
+            .where(ApplicationApiKey.tenant_id == actor.tenant_id)
+            .where(ApplicationApiKey.is_active.is_(True))
+        )
+    ).scalar_one()
+    return _serialize_application(application, credential_count=int(count or 0))
+
+
+@router.patch("/{application_id}")
+async def update_application(
+    application_id: str,
+    payload: ApplicationUpdateRequest,
+    actor: RoleContext = Depends(require_application_admin),
+    db: AsyncSession = Depends(get_tenant_db),
+) -> dict[str, object]:
+    application = (
+        await db.execute(
+            select(Application)
+            .where(Application.id == application_id)
+            .where(Application.tenant_id == actor.tenant_id)
+        )
+    ).scalar_one_or_none()
+    if application is None:
+        raise HTTPException(status_code=404, detail="Application not found.")
+    if payload.name is not None:
+        application.name = payload.name
+    if payload.status is not None:
+        application.status = payload.status
+    await _audit(db, actor, "application_updated", {"application_id": application.id, "status": application.status})
+    await db.commit()
+    return _serialize_application(application)
+
+
+@router.post("/{application_id}/credentials", status_code=status.HTTP_201_CREATED)
+async def create_application_credential(
+    application_id: str,
+    payload: CredentialCreateRequest,
+    actor: RoleContext = Depends(require_application_admin),
+    db: AsyncSession = Depends(get_tenant_db),
+) -> dict[str, object]:
+    application = (
+        await db.execute(
+            select(Application)
+            .where(Application.id == application_id)
+            .where(Application.tenant_id == actor.tenant_id)
+        )
+    ).scalar_one_or_none()
+    if application is None:
+        raise HTTPException(status_code=404, detail="Application not found.")
+    if application.status != "active":
+        raise HTTPException(status_code=409, detail="Credentials cannot be created for a suspended application.")
+    duplicate = (
+        await db.execute(
+            select(ApplicationApiKey.id)
+            .where(ApplicationApiKey.tenant_id == actor.tenant_id)
+            .where(ApplicationApiKey.application_id == application.id)
+            .where(ApplicationApiKey.name == payload.name)
+            .where(ApplicationApiKey.is_active.is_(True))
+        )
+    ).scalar_one_or_none()
+    if duplicate:
+        raise HTTPException(status_code=409, detail="Credential name already exists.")
+    if payload.expires_at and payload.expires_at <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=422, detail="expires_at must be in the future.")
+    raw_key = f"gx_{secrets.token_urlsafe(32)}"
+    credential = ApplicationApiKey(
+        tenant_id=actor.tenant_id,
+        application_id=application.id,
+        name=payload.name,
+        key_prefix=raw_key[:16],
+        key_hash=hash_api_key(raw_key),
+        is_active=True,
+        expires_at=payload.expires_at,
+    )
+    db.add(credential)
+    await db.flush()
+    await _audit(db, actor, "application_credential_created", {"application_id": application.id, "credential_id": credential.id, "key_prefix": credential.key_prefix})
+    await db.commit()
+    return {
+        "id": credential.id,
+        "name": credential.name,
+        "key_prefix": credential.key_prefix,
+        "secret": raw_key,
+        "expires_at": credential.expires_at.isoformat() if credential.expires_at else None,
+        "warning": "Store this secret now. GuardAxis will not display it again.",
+    }
+
+
+@router.delete("/{application_id}/credentials/{credential_id}")
+async def revoke_application_credential(
+    application_id: str,
+    credential_id: str,
+    actor: RoleContext = Depends(require_application_admin),
+    db: AsyncSession = Depends(get_tenant_db),
+) -> dict[str, object]:
+    credential = (
+        await db.execute(
+            select(ApplicationApiKey)
+            .where(ApplicationApiKey.id == credential_id)
+            .where(ApplicationApiKey.application_id == application_id)
+            .where(ApplicationApiKey.tenant_id == actor.tenant_id)
+        )
+    ).scalar_one_or_none()
+    if credential is None:
+        raise HTTPException(status_code=404, detail="Credential not found.")
+    credential.is_active = False
+    await _audit(db, actor, "application_credential_revoked", {"application_id": application_id, "credential_id": credential_id})
+    await db.commit()
+    return {"success": True, "credential_id": credential_id, "status": "revoked"}
+

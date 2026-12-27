@@ -595,7 +595,7 @@ def test_in_memory_and_siem_tenant_isolation():
     asyncio.run(_check_siem())
 
 
-def test_orm_nullability_matches_postgres_0005():
+def test_orm_nullability_matches_current_postgres_schema():
     mig_dsn, _ = _require_pg_dsns()
     sync_mig_dsn = mig_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
     mig_engine = create_engine(sync_mig_dsn)
@@ -614,7 +614,7 @@ def test_orm_nullability_matches_postgres_0005():
                 )
             ).all()
         pg_nullability = {(t, c): n for t, c, n in rows}
-        for table_name, col_name in [
+        expected_nullability = {
             ("conversations", "tenant_id"),
             ("conversations", "application_id"),
             ("messages", "tenant_id"),
@@ -624,10 +624,17 @@ def test_orm_nullability_matches_postgres_0005():
             ("user_roles", "tenant_id"),
             ("conversation_assignments", "tenant_id"),
             ("analyst_sessions", "tenant_id"),
-            ("audit_events", "tenant_id"),
-        ]:
-            assert pg_nullability.get((table_name, col_name)) == "NO"
+        }
+        # 0005 correctly made every legacy tenant column NOT NULL after the
+        # explicit 0004 backfill.  0008 intentionally made audit_events.tenant_id
+        # nullable again so platform-scope audit events can have no tenant.
+        # The old assertion compared the current head to the historical 0005
+        # shape and therefore reported a false migration defect.
+        expected_nullability.add(("audit_events", "tenant_id"))
+        for table_name, col_name in expected_nullability:
+            expected = "YES" if (table_name, col_name) == ("audit_events", "tenant_id") else "NO"
+            assert pg_nullability.get((table_name, col_name)) == expected
             orm_col = Base.metadata.tables[table_name].c[col_name]
-            assert orm_col.nullable is False
+            assert orm_col.nullable is (expected == "YES")
     finally:
         mig_engine.dispose()

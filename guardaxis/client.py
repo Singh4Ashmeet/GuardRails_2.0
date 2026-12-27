@@ -7,6 +7,7 @@ behavior explicit to the host application.
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import re
@@ -26,11 +27,12 @@ from backend.pipeline.llm_classifier import LLMResult
 from backend.pipeline.output_guardrails import OutputGuardrails
 from backend.pipeline.preprocessor import Preprocessor, sanitize_text_input
 from backend.pipeline.risk_taxonomy import RiskTaxonomy
-from backend.pipeline.rules_engine import PolicyEngine
 from backend.pipeline.signal_extractor import SignalExtractor
+from backend.services.policy_runtime import PolicySnapshot, policy_runtime
 from config.settings import settings
 
 from .models import Decision, EventReceipt, HealthStatus, ToolDecision
+from .native import NativeCore, available as native_core_available
 from .policy import (
     DEFAULT_DENIED_TOOLS,
     contains_dangerous_command,
@@ -52,6 +54,8 @@ class GuardAxisConfig:
     """Configuration for a local GuardAxis middleware instance."""
 
     application_id: str = "guardaxis-sdk"
+    tenant_id: str = "local"
+    use_native_core: bool = True
     domain_profile: str = ""
     max_message_length: int = settings.MAX_MESSAGE_LENGTH
     max_history_turns: int = settings.MAX_HISTORY_TURNS
@@ -63,6 +67,11 @@ class GuardAxisConfig:
     event_sink: Callable[[dict[str, Any]], object] | None = field(default=None, repr=False)
     max_event_buffer: int = 1_000
     emit_decisions: bool = True
+    trusted_policy_keys: tuple[tuple[str, str], ...] = ()
+    revoked_policy_keys: tuple[str, ...] = ()
+    policy_url: str | None = None
+    policy_api_key: str | None = field(default=None, repr=False)
+    policy_sync_retries: int = 3
 
     def __post_init__(self) -> None:
         if not self.application_id.strip() or len(self.application_id) > 128:
@@ -73,6 +82,29 @@ class GuardAxisConfig:
             raise ValueError("max_tool_argument_bytes must be at least 1024")
         if self.max_event_buffer <= 0:
             raise ValueError("max_event_buffer must be positive")
+        if self.policy_sync_retries < 0 or self.policy_sync_retries > 5:
+            raise ValueError("policy_sync_retries must be between 0 and 5")
+        if self.policy_url:
+            parsed_policy_url = urlsplit(self.policy_url)
+            if parsed_policy_url.scheme not in {"http", "https"} or not parsed_policy_url.netloc:
+                raise ValueError("policy_url must be an http(s) URL")
+            if not self.policy_api_key or not self.policy_api_key.strip():
+                raise ValueError("policy_api_key is required when policy_url is configured")
+        normalized_policy_keys: list[tuple[str, str]] = []
+        seen_policy_keys: set[str] = set()
+        for key_id, public_key in self.trusted_policy_keys:
+            clean_id = str(key_id).strip()
+            clean_key = str(public_key).strip()
+            if not clean_id or not clean_key or clean_id in seen_policy_keys:
+                raise ValueError("trusted_policy_keys must contain unique non-empty key entries")
+            seen_policy_keys.add(clean_id)
+            normalized_policy_keys.append((clean_id, clean_key))
+        object.__setattr__(self, "trusted_policy_keys", tuple(normalized_policy_keys))
+        object.__setattr__(
+            self,
+            "revoked_policy_keys",
+            tuple(dict.fromkeys(str(item).strip() for item in self.revoked_policy_keys if str(item).strip())),
+        )
         if self.event_url:
             parsed = urlsplit(self.event_url)
             if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -94,9 +126,20 @@ class GuardAxis:
             max_message_length=settings.MAX_MESSAGE_LENGTH,
             max_history_turns=settings.MAX_HISTORY_TURNS,
         )
+        self._native_core = None
+        if self.config.use_native_core and native_core_available():
+            self._native_core = NativeCore(
+                application_id=self.config.application_id,
+                tenant_id=self.config.tenant_id,
+            )
+            for key_id, public_key in self.config.trusted_policy_keys:
+                self._native_core.add_trusted_policy_key(
+                    key_id,
+                    public_key,
+                    state="revoked" if key_id in self.config.revoked_policy_keys else "active",
+                )
         self._preprocessor = Preprocessor()
         self._signals = SignalExtractor()
-        self._rules = PolicyEngine()
         self._aggregator = DecisionAggregator()
         self._conversation = ConversationAnalyzer(max_conversations=256)
         self._taxonomy = RiskTaxonomy(self.config.domain_profile or settings.DOMAIN_PACK)
@@ -113,12 +156,77 @@ class GuardAxis:
     ) -> Decision:
         """Inspect user input and return an action the host app can enforce."""
         request_id = uuid.uuid4().hex
+        snapshot = policy_runtime.snapshot()
+        invalid_policy = self._native_policy_error()
+        if invalid_policy is not None:
+            decision = self._evaluation_error_decision(
+                request_id=request_id,
+                snapshot=snapshot,
+                reason="Signed application policy is invalid; request blocked.",
+                classification="INVALID_POLICY",
+                policy_invalid_reason=invalid_policy,
+            )
+            self._maybe_emit("input_decision", decision)
+            return decision
         conv_id = self._context_value(context, "conv_id", request_id)
         normalized_history = self._normalize_history(history or context and context.get("history") or ())
-        result = self._evaluate(message, normalized_history, conv_id=conv_id, request_id=request_id)
-        decision = self._decision_from_result(result, request_id=request_id)
+        try:
+            result = self._evaluate(
+                message,
+                normalized_history,
+                conv_id=conv_id,
+                request_id=request_id,
+                policy_snapshot=snapshot,
+            )
+            decision = self._decision_from_result(result, request_id=request_id)
+        except Exception:
+            decision = self._evaluation_error_decision(
+                request_id=request_id,
+                snapshot=snapshot,
+                reason="Input evaluation failed; request blocked.",
+            )
         self._maybe_emit("input_decision", decision)
         return decision
+
+    def activate_signed_policy(self, bundle: Mapping[str, Any]) -> dict[str, Any]:
+        """Verify and activate a signed policy through the native Rust core.
+
+        The SDK never treats transport success as trust. Source checkouts
+        without the native extension fail closed instead of evaluating a
+        second, divergent policy format in Python.
+        """
+        if self._native_core is None:
+            raise RuntimeError("signed policy activation requires the guardaxis_native Rust extension")
+        digest = self._native_core.activate_failure_policy(bundle)
+        return {
+            "activated": True,
+            "failure_policy_version": bundle.get("failure_policy_version"),
+            "canonical_sha256": digest,
+        }
+
+    async def sync_policy(self) -> dict[str, Any]:
+        """Fetch the current policy with bounded retry, then verify locally."""
+        if not self.config.policy_url:
+            raise RuntimeError("policy_url is not configured")
+        headers = {"x-api-key": self.config.policy_api_key or ""}
+        last_error: Exception | None = None
+        for attempt in range(self.config.policy_sync_retries + 1):
+            try:
+                async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+                    response = await client.get(self.config.policy_url, headers=headers)
+                    if response.status_code in {408, 429} or response.status_code >= 500:
+                        response.raise_for_status()
+                    response.raise_for_status()
+                    payload = response.json()
+                    if not isinstance(payload, Mapping) or not isinstance(payload.get("bundle"), Mapping):
+                        raise ValueError("policy response does not contain a bundle")
+                    return self.activate_signed_policy(payload["bundle"])
+            except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+                last_error = exc
+                if attempt >= self.config.policy_sync_retries:
+                    break
+                await asyncio.sleep(min(0.25 * (2**attempt), 2.0))
+        raise RuntimeError("signed policy synchronization failed; local policy was not changed") from last_error
 
     def inspect_output(
         self,
@@ -128,46 +236,76 @@ class GuardAxis:
     ) -> Decision:
         """Inspect model output and sanitize or replace unsafe text."""
         request_id = uuid.uuid4().hex
+        snapshot = policy_runtime.snapshot()
+        invalid_policy = self._native_policy_error()
+        if invalid_policy is not None:
+            decision = self._evaluation_error_decision(
+                request_id=request_id,
+                snapshot=snapshot,
+                reason="Signed application policy is invalid; response blocked.",
+                classification="INVALID_POLICY",
+                policy_invalid_reason=invalid_policy,
+            )
+            self._maybe_emit("output_decision", decision)
+            return decision
         conv_id = self._context_value(context, "conv_id", request_id)
-        result = self._evaluate(message, (), conv_id=conv_id, request_id=request_id)
-        taxonomy = self._taxonomy.classify(result["signals"], result["attack_stage"], result["conversation_reasons"])
-        output = self._output_guardrails.validate(
-            verdict=result["verdict"],
-            message_to_user=message,
-            rationale=result["rationale"],
-            taxonomy_categories=taxonomy.categories,
-        )
-        if result["verdict"] == "BLOCK":
-            action = "BLOCK"
-            allowed = False
-        elif result["verdict"] == "ESCALATE":
-            action = "REQUIRE_REVIEW"
-            allowed = False
-        elif output.action in {"REDACT", "REPLACE"}:
-            action = "SANITIZE"
-            allowed = True
-        else:
-            action = "ALLOW"
-            allowed = True
-        decision = Decision(
-            action=action,
-            allowed=allowed,
-            risk_score=result["score"],
-            confidence=result["confidence"],
-            reason="; ".join(output.reasons) if output.reasons else result["rationale"],
-            signals=tuple(result["signals"]),
-            rules=tuple(result["rules"]),
-            sanitized_content=output.safe_message,
-            request_id=request_id,
-            metadata={
-                "output_action": output.action,
-                "redactions": list(output.redactions_applied),
-                "policy_flags": list(output.policy_flags),
-                "attack_stage": result["attack_stage"],
-                "taxonomy_categories": taxonomy.categories,
-                "conv_id": result["conv_id"],
-            },
-        )
+        try:
+            result = self._evaluate(
+                message,
+                (),
+                conv_id=conv_id,
+                request_id=request_id,
+                policy_snapshot=snapshot,
+            )
+            taxonomy = self._taxonomy.classify(
+                result["signals"], result["attack_stage"], result["conversation_reasons"]
+            )
+            output = self._output_guardrails.validate(
+                verdict=result["verdict"],
+                message_to_user=message,
+                rationale=result["rationale"],
+                taxonomy_categories=taxonomy.categories,
+            )
+            if result["verdict"] == "BLOCK":
+                action = "BLOCK"
+                allowed = False
+            elif result["verdict"] == "ESCALATE":
+                action = "REQUIRE_REVIEW"
+                allowed = False
+            elif output.action in {"REDACT", "REPLACE"}:
+                action = "SANITIZE"
+                allowed = True
+            else:
+                action = "ALLOW"
+                allowed = True
+            decision = Decision(
+                action=action,
+                allowed=allowed,
+                risk_score=result["score"],
+                confidence=result["confidence"],
+                reason="; ".join(output.reasons) if output.reasons else result["rationale"],
+                signals=tuple(result["signals"]),
+                rules=tuple(result["rules"]),
+                sanitized_content=output.safe_message,
+                request_id=request_id,
+                source="python-policy-evaluator",
+                metadata={
+                    **self._policy_metadata(result),
+                    "evaluator": "python",
+                    "output_action": output.action,
+                    "redactions": list(output.redactions_applied),
+                    "policy_flags": list(output.policy_flags),
+                    "attack_stage": result["attack_stage"],
+                    "taxonomy_categories": taxonomy.categories,
+                    "conv_id": result["conv_id"],
+                },
+            )
+        except Exception:
+            decision = self._evaluation_error_decision(
+                request_id=request_id,
+                snapshot=snapshot,
+                reason="Output evaluation failed; response blocked.",
+            )
         self._maybe_emit("output_decision", decision)
         return decision
 
@@ -185,6 +323,25 @@ class GuardAxis:
         authenticated application role before executing those operations.
         """
         request_id = uuid.uuid4().hex
+        snapshot = policy_runtime.snapshot()
+        invalid_policy = self._native_policy_error()
+        if invalid_policy is not None:
+            decision = ToolDecision(
+                tool_name=str(tool_name)[:128],
+                action="BLOCK",
+                allowed=False,
+                reason="Signed application policy is invalid; invocation blocked.",
+                request_id=request_id,
+                metadata={
+                    **self._snapshot_metadata(snapshot),
+                    "evaluator": "python",
+                    "error_classification": "INVALID_POLICY",
+                    "policy_invalid_reason": invalid_policy,
+                    "fail_closed": True,
+                },
+            )
+            self._maybe_emit("tool_decision", decision)
+            return decision
         try:
             normalized_name = normalize_tool_name(tool_name)
         except ValueError as exc:
@@ -194,6 +351,11 @@ class GuardAxis:
                 allowed=False,
                 reason=str(exc),
                 request_id=request_id,
+                metadata={
+                    **self._snapshot_metadata(snapshot),
+                    "evaluator": "python",
+                    "fail_closed": True,
+                },
             )
             self._maybe_emit("tool_decision", decision)
             return decision
@@ -209,6 +371,11 @@ class GuardAxis:
                 allowed=False,
                 reason=error,
                 request_id=request_id,
+                metadata={
+                    **self._snapshot_metadata(snapshot),
+                    "evaluator": "python",
+                    "fail_closed": True,
+                },
             )
             self._maybe_emit("tool_decision", decision)
             return decision
@@ -221,7 +388,12 @@ class GuardAxis:
                 allowed=False,
                 reason="Tool arguments contain credential-like fields.",
                 request_id=request_id,
-                metadata={"sensitive_argument_keys": sensitive_keys[:20]},
+                metadata={
+                    **self._snapshot_metadata(snapshot),
+                    "evaluator": "python",
+                    "fail_closed": True,
+                    "sensitive_argument_keys": sensitive_keys[:20],
+                },
             )
             self._maybe_emit("tool_decision", decision)
             return decision
@@ -233,17 +405,41 @@ class GuardAxis:
                 allowed=False,
                 reason="Tool arguments contain a dangerous command pattern.",
                 request_id=request_id,
+                metadata={
+                    **self._snapshot_metadata(snapshot),
+                    "evaluator": "python",
+                    "fail_closed": True,
+                },
             )
             self._maybe_emit("tool_decision", decision)
             return decision
 
         serialized = json.dumps({"tool": normalized_name, "arguments": arguments}, sort_keys=True)
-        input_decision = self._evaluate(
-            serialized,
-            (),
-            conv_id=self._context_value(context, "conv_id", request_id),
-            request_id=request_id,
-        )
+        try:
+            input_decision = self._evaluate(
+                serialized,
+                (),
+                conv_id=self._context_value(context, "conv_id", request_id),
+                request_id=request_id,
+                policy_snapshot=snapshot,
+            )
+        except Exception:
+            decision = ToolDecision(
+                tool_name=normalized_name,
+                action="BLOCK",
+                allowed=False,
+                reason="Tool evaluation failed; invocation blocked.",
+                request_id=request_id,
+                metadata={
+                    **self._snapshot_metadata(snapshot),
+                    "evaluator": "python",
+                    "error_classification": "ERROR",
+                    "fail_closed": True,
+                    "conv_id": self._context_value(context, "conv_id", request_id),
+                },
+            )
+            self._maybe_emit("tool_decision", decision)
+            return decision
         if input_decision["verdict"] == "BLOCK":
             action, allowed = "BLOCK", False
             reason = input_decision["rationale"] or "Tool call matched a blocking policy."
@@ -270,6 +466,8 @@ class GuardAxis:
             request_id=request_id,
             sanitized_arguments=arguments if allowed else None,
             metadata={
+                **self._policy_metadata(input_decision),
+                "evaluator": "python",
                 "attack_stage": input_decision["attack_stage"],
                 "conv_id": input_decision["conv_id"],
             },
@@ -303,8 +501,12 @@ class GuardAxis:
                 allowed=False,
                 reason="Unsupported action.",
                 request_id=request_id,
+                metadata={
+                    **inspected.metadata,
+                    "requested_action": normalized_action,
+                },
             )
-        if inspected.action == "BLOCK":
+        if inspected.action in {"BLOCK", "ERROR"}:
             return ToolDecision(
                 tool_name=inspected.tool_name,
                 action="BLOCK",
@@ -314,7 +516,10 @@ class GuardAxis:
                 signals=inspected.signals,
                 rules=inspected.rules,
                 request_id=request_id,
-                metadata={"requested_action": normalized_action},
+                metadata={
+                    **inspected.metadata,
+                    "requested_action": normalized_action,
+                },
             )
         if normalized_action in _PRIVILEGED_ACTIONS and not normalized_roles.intersection({"admin", "security_operator"}):
             return ToolDecision(
@@ -324,7 +529,10 @@ class GuardAxis:
                 reason="Privileged action requires an admin or security_operator role.",
                 risk_score=inspected.risk_score,
                 request_id=request_id,
-                metadata={"requested_action": normalized_action},
+                metadata={
+                    **inspected.metadata,
+                    "requested_action": normalized_action,
+                },
             )
         explicitly_allowed = inspected.tool_name in set(self.config.allowed_tools)
         if inspected.action == "RESTRICT_TOOL" and not (
@@ -339,7 +547,10 @@ class GuardAxis:
                 reason=inspected.reason,
                 risk_score=inspected.risk_score,
                 request_id=request_id,
-                metadata={"requested_action": normalized_action},
+                metadata={
+                    **inspected.metadata,
+                    "requested_action": normalized_action,
+                },
             )
         return ToolDecision(
             tool_name=inspected.tool_name,
@@ -351,7 +562,10 @@ class GuardAxis:
             rules=inspected.rules,
             request_id=request_id,
             sanitized_arguments=inspected.sanitized_arguments,
-            metadata={"requested_action": normalized_action},
+            metadata={
+                **inspected.metadata,
+                "requested_action": normalized_action,
+            },
         )
 
     def emit_event(self, event_type: str, payload: Mapping[str, Any] | None = None) -> EventReceipt:
@@ -439,20 +653,49 @@ class GuardAxis:
 
     def health(self) -> HealthStatus:
         """Return local middleware readiness without probing remote services."""
-        policy_loaded = bool(self._rules.rules)
-        signal_pack_loaded = bool(self._signals.signals)
-        status = "ready" if policy_loaded and signal_pack_loaded else "degraded"
+        policy_snapshot = policy_runtime.snapshot()
+        policy_loaded = bool(policy_snapshot.enforcement_available and policy_snapshot.engine.available and policy_snapshot.engine.rules)
+        signal_pack_loaded = bool(self._signals.available and self._signals.signals)
+        invalid_policy = self._native_policy_error()
+        status = "ready" if policy_loaded and signal_pack_loaded and invalid_policy is None else "degraded"
+        checks = {
+            "policy": "ok" if policy_loaded else "unavailable",
+            "signals": "ok" if signal_pack_loaded else "unavailable",
+            "event_delivery": "degraded" if self._event_delivery_failures else "ok",
+        }
+        if self._native_core is not None and invalid_policy is not None:
+            checks["native_core"] = "invalid_policy"
+        elif self._native_core is not None:
+            checks["native_core"] = "ok"
+        else:
+            checks["native_core"] = "fallback"
+        if not policy_snapshot.enforcement_available:
+            checks["policy"] = "unavailable"
+        if not self._signals.available:
+            checks["signals"] = "unavailable"
         return HealthStatus(
             status=status,
             version=SDK_VERSION,
             policy_loaded=policy_loaded,
             signal_pack_loaded=signal_pack_loaded,
             pending_events=len(self._events),
-            checks={
-                "policy": "ok" if policy_loaded else "unavailable",
-                "signals": "ok" if signal_pack_loaded else "unavailable",
-                "event_delivery": "degraded" if self._event_delivery_failures else "ok",
-            },
+            checks=checks,
+        )
+
+    @staticmethod
+    def _with_request_id(decision: Decision, request_id: str) -> Decision:
+        return Decision(
+            action=decision.action,
+            allowed=decision.allowed,
+            risk_score=decision.risk_score,
+            confidence=decision.confidence,
+            reason=decision.reason,
+            signals=decision.signals,
+            rules=decision.rules,
+            sanitized_content=decision.sanitized_content,
+            request_id=request_id,
+            source=decision.source,
+            metadata=decision.metadata,
         )
 
     def drain_events(self, *, max_events: int = 100) -> list[dict[str, Any]]:
@@ -477,6 +720,7 @@ class GuardAxis:
         *,
         conv_id: str,
         request_id: str,
+        policy_snapshot: PolicySnapshot,
     ) -> dict[str, Any]:
         if not isinstance(message, str) or not message.strip():
             raise ValueError("message must be a non-empty string")
@@ -484,7 +728,7 @@ class GuardAxis:
         bounded_message = sanitize_text_input(message, max_length=self.config.max_message_length)
         processed = self._preprocessor.process(bounded_message, history)
         signals = self._signals.extract(processed, history)
-        rules = self._rules.check(processed, signals)
+        rules = policy_snapshot.engine.check(processed, signals)
         conversation = self._conversation.analyze(
             conv_id,
             signals.active_signals,
@@ -499,7 +743,14 @@ class GuardAxis:
             model_name="",
             transport="local",
         )
-        verdict = self._aggregator.aggregate(llm, signals, rules, 0, conversation=conversation)
+        verdict = self._aggregator.aggregate(
+            llm,
+            signals,
+            rules,
+            0,
+            conversation=conversation,
+            runtime_config=policy_snapshot.decision_config,
+        )
         verdict.request_id = request_id
         return {
             "verdict": verdict.verdict,
@@ -512,6 +763,10 @@ class GuardAxis:
             "conversation_reasons": list(verdict.conversation_reasons),
             "sanitized": processed.cleaned_message,
             "conv_id": conv_id,
+            "policy_generation": policy_snapshot.generation,
+            "policy_version": policy_snapshot.version,
+            "policy_digest": policy_snapshot.digest,
+            "policy_cache_identity": policy_snapshot.cache_identity,
         }
 
     def _decision_from_result(self, result: dict[str, Any], *, request_id: str) -> Decision:
@@ -528,6 +783,8 @@ class GuardAxis:
             sanitized_content=result["sanitized"],
             request_id=request_id,
             metadata={
+                **self._policy_metadata(result),
+                "evaluator": "python",
                 "verdict": verdict,
                 "attack_stage": result["attack_stage"],
                 "conversation_reasons": result["conversation_reasons"],
@@ -535,6 +792,72 @@ class GuardAxis:
                 "offline": True,
             },
         )
+
+    @staticmethod
+    def _snapshot_metadata(snapshot: PolicySnapshot) -> dict[str, Any]:
+        return {
+            "policy_generation": snapshot.generation,
+            "policy_version": snapshot.version,
+            "policy_digest": snapshot.digest,
+            "policy_cache_identity": snapshot.cache_identity,
+        }
+
+    @classmethod
+    def _policy_metadata(cls, result: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            key: result[key]
+            for key in (
+                "policy_generation",
+                "policy_version",
+                "policy_digest",
+                "policy_cache_identity",
+            )
+            if key in result
+        }
+
+    @classmethod
+    def _evaluation_error_decision(
+        cls,
+        *,
+        request_id: str,
+        snapshot: PolicySnapshot,
+        reason: str,
+        classification: str = "ERROR",
+        policy_invalid_reason: str | None = None,
+    ) -> Decision:
+        return Decision(
+            action="BLOCK",
+            allowed=False,
+            risk_score=100.0,
+            confidence=1.0,
+            reason=reason,
+            request_id=request_id,
+            source="python-policy-evaluator",
+            metadata={
+                **cls._snapshot_metadata(snapshot),
+                "evaluator": "python",
+                "error_classification": classification,
+                "policy_invalid_reason": policy_invalid_reason,
+                "fail_closed": True,
+            },
+        )
+
+    def _native_policy_error(self) -> str | None:
+        """Return a local signed-policy lifecycle error, if one is active."""
+        if self._native_core is None:
+            return None
+        health = getattr(self._native_core, "health", None)
+        if health is None:
+            return None
+        try:
+            payload = health()
+        except Exception:
+            return "native_policy_state_unavailable"
+        if not isinstance(payload, Mapping) or "active_policy_valid" not in payload:
+            return None
+        if payload.get("active_policy_valid") is False:
+            return str(payload.get("active_policy_error") or "active_policy_invalid")
+        return None
 
     def _maybe_emit(self, event_type: str, decision: Decision | ToolDecision) -> None:
         if self.config.emit_decisions:

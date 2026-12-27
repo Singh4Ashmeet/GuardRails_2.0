@@ -1,0 +1,478 @@
+{
+  "schema_version": 1,
+  "project": "GuardAxis",
+  "inventory_timestamp": "2026-12-27T00:00:00+05:30",
+  "authoritative_checkout": {
+    "path": "D:/GuardAxis",
+    "branch": "main",
+    "baseline_commit": "dcd7f6b",
+    "tracked_worktree_changes": true,
+    "preserved_untracked_paths": [
+      "0005_original.py",
+      "0007_original.py",
+      "0011_original.py",
+      "artifacts/",
+      "backend-junit-local.xml",
+      "secrets/",
+      "test_original.py",
+      "backend/routers/applications.py",
+      "backend/tests/test_applications_router.py",
+      "conformance/",
+      "docs/ARCHITECTURE.md",
+      "docs/CONFORMANCE.md",
+      "docs/IMPLEMENTATION_INVENTORY.json",
+      "docs/IMPLEMENTATION_LEDGER.md",
+      "docs/LEGAL_REVIEW.md",
+      "docs/PROXY.md",
+      "docs/RUST_CORE.md",
+      "docs/SECURITY.md",
+      "docs/TESTING.md",
+      "docs/THIRD_PARTY_LICENSES.json",
+      "docs/THIRD_PARTY_LICENSES.md",
+      "docs/THREAT_MODEL.md",
+      "frontend/src/components/DeveloperWorkspace.jsx",
+      "frontend/src/components/PublicPage.jsx",
+      "frontend/src/styles/developer.css",
+      "frontend/src/styles/public.css",
+      "guardaxis/native.py",
+      "pyproject.toml",
+      "rust/",
+      "scripts/generate_license_inventory.py",
+      "scripts/run_conformance.py",
+      "docs/SKIPPED_TEST_AUDIT.md",
+      "docs/AUDIT_INTEGRITY.md",
+      "backend/tests/test_h35_audit_integrity.py",
+      "backend/tests/test_h37_fail_closed.py",
+      "backend/tests/test_h38_audit_multiprocess.py"
+    ]
+  },
+  "verification_baseline": {
+    "backend_command": "python -m pytest -q -rs backend/tests",
+    "backend_result": {
+      "passed": 301,
+      "skipped": 100,
+      "failed": 0,
+      "warnings": 42,
+      "duration_seconds": 75.69
+    },
+    "frontend_lint_command": "npm run lint",
+    "frontend_lint_result": "passed",
+    "frontend_build_command": "npm run build",
+    "frontend_build_result": "passed",
+    "alembic_heads_command": "alembic heads",
+    "alembic_heads": ["0017_phase2_failure_policy_store"],
+    "toolchain": {
+      "rustc": "1.101.0",
+      "cargo": "1.101.0",
+      "maturin": "1.15.0"
+    },
+    "live_checks": [
+      {
+        "url_path": "/health",
+        "status_code": 200,
+        "result": "ok",
+        "version": "0.3.0"
+      },
+      {
+        "url_path": "/health/ready",
+        "status_code": 200,
+        "result": "ready",
+        "policy_state": "recovered",
+        "known_degradation": "postgresql_wal: wal_capacity_unverified_operational_only"
+      },
+      {
+        "url_path": "/demo",
+        "status_code": 200,
+        "result": "frontend HTML served"
+      }
+    ],
+    "local_native_checks": {
+      "cargo_test_workspace": "25 passed (11 core, 14 proxy, 0 PyO3 unit tests)",
+      "cargo_clippy_workspace_all_targets": "passed with -D warnings",
+      "pyo3_maturin_develop": "passed on CPython 3.11 Windows x86_64",
+      "windows_cp313_wheel": "built guardaxis_native-0.1.0-cp313-cp313-win_amd64.whl; installed in a clean disposable venv; native import passed",
+      "python_sdk_with_native_core": "12 passed (11 SDK compatibility, 1 signed-policy envelope)",
+      "conformance_v1": "7 passed",
+      "proxy_tests": "14 passed; liveness/readiness, policy lifecycle, auth, spoofed headers, fail-closed inspection, limits, rate limiting, request IDs, and safe health responses",
+      "pyo3_native_import": "passed after local maturin develop on CPython 3.11"
+    },
+    "h2_status": {
+      "status": "closed_verified_scope",
+        "reason": "H2.8 confirms the intentionally platform-wide operational registry, verifies its authorization boundaries, and passes the H2-specific release gates. The legacy audit_events.tenant_id assertion is separately tracked outside H2; only Windows x86_64 CPython 3.13 wheel coverage is verified."
+    },
+      "h2_8_verification": {
+        "scope_model": "hybrid product architecture; H2 operational Failure Policy Registry is platform-wide",
+        "scope_document": "docs/POLICY_SCOPE_MODEL.md",
+        "policy_suite_command": "python -m pytest -q -rs backend/tests/test_phase2_failure_policy_registry.py backend/tests/test_phase2_failure_policy_cli.py backend/tests/test_h27_http_integration.py",
+        "policy_suite_result": "25 passed, 1 warning; disposable PostgreSQL 16, real guardaxis_app/control_plane roles, real HTTP stack, spawned processes",
+        "verified_boundaries": [
+          "control-plane activation is allowed",
+          "runtime application principals are read-only consumers",
+          "tenant/application scope substitution is rejected",
+          "global response metadata excludes signing and database secrets",
+          "active/LKG/baseline recovery remains verified"
+        ],
+        "legacy_failure_document": "docs/KNOWN_LEGACY_PG_FAILURES.md",
+        "legacy_failure_classification": {
+          "siem_subprocess": "H2 test-environment secret propagation fixed; exact test passes",
+          "orm_nullability": "pre-existing migration 0008 versus stale 0005 assertion; remains open outside H2"
+        },
+        "native_support_matrix": {
+          "officially_supported": ["Windows x86_64 CPython 3.13"],
+          "verified": ["Windows x86_64 CPython 3.13"],
+          "unverified": ["Linux x86_64", "Linux aarch64", "macOS Apple Silicon", "macOS x86_64"]
+        }
+      },
+      "h2_7_verification": {
+        "postgres_http_process_command": "python -m pytest -q -rs backend/tests/test_h27_http_integration.py",
+        "postgres_http_process_result": "3 passed, 1 warning; PostgreSQL 16, real guardaxis_app/control_plane roles, real FastAPI ASGI stack, spawned processes",
+        "sdk_sync_command": "D:/GuardAxis/.venv/Scripts/python.exe -m pytest -q -rs backend/tests/test_h27_sdk_sync_integration.py",
+        "sdk_sync_result": "2 passed, 4 warnings; loopback HTTP server and native CPython 3.11 editable installation",
+        "policy_postgres_slice": "20 passed, 1 warning",
+        "verified": [
+          "row-lock serialization and duplicate rehydration",
+          "runtime-role SELECT-only policy access and PostgreSQL RLS tenant visibility",
+          "authenticated API-key retrieval, expiry, revocation, and scope substitution denial",
+          "separate-process active recovery, LKG fallback, and revoked-key baseline fallback",
+          "bounded SDK retries and local verification before activation"
+        ],
+        "not_verified": [
+          "tenant-owned policy isolation; migration 0017 is explicitly platform-wide",
+          "Linux x86_64/aarch64 and macOS native wheel builds"
+        ]
+      },
+    "skipped_test_audit": {
+      "document": "docs/FINAL_BACKEND_HARDENING_REPORT.md",
+      "machine_readable_inventory": "artifacts/backend-hardening-final.xml",
+      "count": 100,
+      "classification": "99 original nodes executed successfully with disposable/native dependencies; 1 optional fixed-port Redis probe remains environment-skipped"
+    },
+    "baseline_scope_note": "The root pytest command is not used because an existing untracked test_original.py contains invalid/null-byte content. The file is preserved and excluded from this baseline."
+  },
+  "components": [
+    {
+      "id": "backend.application_lifecycle",
+      "area": "backend",
+      "status": "implemented",
+      "evidence": [
+        "backend/routers/applications.py",
+        "backend/tests/test_applications_router.py"
+      ],
+      "implemented": [
+        "tenant-scoped application listing, creation, detail, and suspension",
+        "ADMIN-scoped credential creation with one-time secret reveal",
+        "credential revocation and audit events",
+        "stored credential hashing without secret responses"
+      ],
+      "verification": "2 application lifecycle tests pass"
+    },
+    {
+      "id": "backend.pipeline",
+      "area": "backend",
+      "status": "implemented",
+      "evidence": [
+        "backend/pipeline/preprocessor.py",
+        "backend/pipeline/signal_extractor.py",
+        "backend/pipeline/rules_engine.py",
+        "backend/pipeline/conversation_analyzer.py",
+        "backend/pipeline/llm_classifier.py",
+        "backend/pipeline/decision_aggregator.py",
+        "backend/pipeline/output_guardrails.py",
+        "backend/pipeline/guardrail_runtime.py",
+        "backend/services/policy_runtime.py",
+        "backend/tests/test_h37_fail_closed.py",
+        "backend/tests/test_h38_audit_multiprocess.py"
+      ],
+      "verification": "299 passed, 98 environment-gated integration skips, 0 failed; H3.7 fail-closed and H3.8 PostgreSQL multi-process tests included; see docs/SKIPPED_TEST_AUDIT.md"
+    },
+    {
+      "id": "backend.identity_and_tenancy",
+      "area": "backend",
+      "status": "implemented",
+      "evidence": [
+        "backend/routers/auth.py",
+        "backend/middleware/auth.py",
+        "backend/middleware/rbac.py",
+        "backend/security/passwords.py",
+        "backend/db/database.py",
+        "backend/migrations/versions/0002_phase1_1_auth_hardening.py",
+        "backend/migrations/versions/0003_phase1_3_tenant_schema.py",
+        "backend/migrations/versions/0005_phase1_3_postgres_rls.py",
+        "backend/migrations/versions/0011_phase_q2_auth_broker.py"
+      ],
+      "verification": "auth, RBAC, tenant, and PostgreSQL security tests pass"
+    },
+    {
+      "id": "backend.audit_and_evidence",
+      "area": "backend",
+      "status": "partial",
+      "evidence": [
+        "backend/db/audit.py",
+        "backend/db/audit_events.py",
+        "backend/services/compliance_export.py",
+        "backend/migrations/versions/0006_phase1_3_siem_outbox.py",
+        "backend/migrations/versions/0014_phase_q2_compliance_retention.py"
+      ],
+      "implemented": [
+        "tenant audit event append and hash verification",
+        "audit trail and compliance export paths",
+        "SIEM outbox and forwarding controls",
+        "retention-related schema and tests"
+      ],
+      "missing_or_unverified": [
+        "Rust evidence WAL",
+        "signed checkpoints and tombstones as a single end-to-end product contract",
+        "local crash-recovery verification for the final evidence implementation"
+      ]
+    },
+    {
+      "id": "backend.openbao_and_failure_policy",
+      "area": "backend",
+      "status": "implemented",
+      "evidence": [
+        "backend/services/openbao_client.py",
+        "backend/services/openbao_provisioning.py",
+        "backend/security/openbao_control_plane_audit.py",
+        "backend/services/failure_policy_registry.py",
+        "backend/services/failure_policy_tooling.py",
+        "backend/migrations/versions/0017_phase2_failure_policy_store.py"
+      ],
+      "verification": "local OpenBao and failure-policy security suites are covered by the existing CI workflow and backend tests; H2.7 disposable PostgreSQL policy/HTTP/process suite passed"
+    },
+    {
+      "id": "backend.api_surface",
+      "area": "backend",
+      "status": "implemented",
+      "routes": [
+        "/health and /health/ready",
+        "/auth/login, /auth/me, /auth/logout",
+        "/analyze",
+        "/events",
+        "/demo/chat",
+        "/conversation/{conv_id}",
+        "/alerts/stream",
+        "/analyst/*",
+        "/admin/*",
+        "/control-plane/*",
+        "/metrics/*",
+        "/policy/current",
+        "/policy/bundles/{bundle_id}"
+      ],
+      "verification": "API route tests and live health/demo checks pass"
+    },
+    {
+      "id": "python.sdk",
+      "area": "sdk",
+      "status": "partial",
+      "evidence": [
+        "guardaxis/client.py",
+        "guardaxis/models.py",
+        "guardaxis/policy.py",
+        "backend/tests/test_guardaxis_sdk.py",
+        "docs/SDK.md"
+      ],
+      "implemented": [
+        "GuardAxis client and configuration",
+        "local deterministic fail-closed decision path",
+        "tool policy validation",
+        "event buffering and authenticated event ingestion",
+        "native signed-policy activation and bounded policy synchronization"
+      ],
+      "missing_or_unverified": [
+        "Linux x86_64/aarch64 and Windows wheel CI",
+        "public package release artifacts and publication workflow",
+        "macOS wheel coverage",
+        "tenant-owned policy distribution records"
+      ]
+    },
+    {
+      "id": "frontend.operator_console",
+      "area": "frontend",
+      "status": "implemented",
+      "evidence": [
+        "frontend/src/App.jsx",
+        "frontend/src/components/AlertList.jsx",
+        "frontend/src/components/AssignmentQueue.jsx",
+        "frontend/src/components/AnalystPanel.jsx",
+        "frontend/src/components/ConversationViewer.jsx",
+        "frontend/src/components/MetricsDashboard.jsx",
+        "frontend/src/components/ComplianceExport.jsx",
+        "frontend/src/components/AdminPanel.jsx"
+      ],
+      "routes": [
+        "/",
+        "/login",
+        "/workspace",
+        "/workspace/queue",
+        "/workspace/cases",
+        "/workspace/metrics",
+        "/workspace/compliance",
+        "/workspace/admin",
+        "/demo"
+      ],
+      "verification": "ESLint and Vite production build pass"
+    },
+    {
+      "id": "frontend.developer_console",
+      "area": "frontend",
+      "status": "partial",
+      "evidence": ["frontend/src/components/DeveloperWorkspace.jsx"],
+      "implemented": [
+        "authenticated application list backed by /applications",
+        "SDK onboarding and copyable integration example",
+        "event boundary explanation with loading, empty, and error states"
+      ],
+      "missing": [
+        "application creation and credential management UI",
+        "application detail and event activity pages",
+        "policy debugging and integration troubleshooting views"
+      ]
+    },
+    {
+      "id": "rust_core",
+      "area": "core",
+      "status": "partial",
+      "evidence": ["rust/Cargo.toml", "rust/guardaxis-core/src/lib.rs"],
+      "implemented": [
+        "Cargo workspace",
+        "bounded input/output/tool inspection",
+        "fail-closed authorization normalization",
+        "signed bundle verification, scope, expiry, revocation, and rollback checks",
+        "canonical JSON hashing and baseline policies",
+        "backend FailurePolicyBundle envelope verification"
+      ],
+      "missing_or_unverified": [
+        "full evidence WAL, signed checkpoints, tombstones, and crash recovery",
+        "RFC 8785 exhaustive number canonicalization",
+        "complete policy compiler and control-plane distribution"
+      ],
+      "verification": "9 Rust unit tests, fmt, and Clippy pass"
+    },
+    {
+      "id": "pyo3_binding",
+      "area": "sdk",
+      "status": "partial",
+      "evidence": ["rust/guardaxis-python/src/lib.rs", "rust/guardaxis-python/pyproject.toml", "guardaxis/native.py"],
+      "implemented": [
+        "PyO3 Core binding",
+        "maturin metadata",
+        "native SDK routing with explicit fallback status",
+        "Windows CPython 3.11 native editable SDK compatibility test",
+        "Windows x86_64 CPython 3.13 wheel build, clean installation, and native import",
+        "signed failure-policy activation through PyO3"
+      ],
+      "missing_or_unverified": [
+        "Linux x86_64/aarch64 and macOS wheel verification",
+        "thread-safety and repeated-call stress tests",
+        "full HTTP sync integration and offline outage test"
+      ]
+    },
+    {
+      "id": "proxy",
+      "area": "deployment",
+      "status": "partial",
+      "evidence": ["rust/guardaxis-proxy/src/main.rs", "docs/PROXY.md"],
+      "implemented": [
+        "independent proxy process",
+        "loopback-only authenticated HTTP transport",
+        "truthful liveness/readiness with active signed-policy and revocation-freshness checks",
+        "input/output/tool inspection gated fail-closed on readiness",
+        "constant-time bearer auth, request IDs, size/timeout/rate limits, and sanitized errors",
+        "separate signed application-policy and failure-policy activation endpoints",
+        "graceful Ctrl+C shutdown"
+      ],
+      "missing_or_unverified": [
+        "authenticated remote TLS/gRPC or named-pipe transport",
+        "OpenAI-compatible streaming translation",
+        "cross-language proxy/SDK differential verification",
+        "proxy isolation/concurrency verification",
+        "distributed revocation refresh",
+        "durable proxy audit integration and policy distribution"
+      ],
+      "verification": "14 Rust proxy tests passed; loopback-only local sidecar contract; no remote transport or production-readiness claim"
+    },
+    {
+      "id": "ci_cd",
+      "area": "delivery",
+      "status": "partial",
+      "evidence": [".github/workflows/ci.yml"],
+      "implemented": [
+        "backend tests",
+        "PostgreSQL/Redis/OpenBao security gate",
+        "migration validation",
+        "frontend lint and build",
+        "Rust format, workspace tests, and Clippy",
+        "PyO3 native wheel build and v1 conformance",
+        "H2.7 disposable PostgreSQL/HTTP policy integration suite",
+        "tracked-file secret/hygiene scan",
+        "gated Render deploy on main"
+      ],
+      "missing_or_unverified": [
+        "frontend unit tests",
+        "Playwright browser tests",
+        "license audit",
+        "multi-platform wheel matrix",
+        "proxy conformance job"
+      ],
+      "implemented_in_worktree_but_not_ci": [
+        "H2.7 native SDK loopback sync suite, proxy process smoke/integration job, application lifecycle UI, public pages, developer workspace, skipped-test audit"
+      ],
+      "release_gate_note": "Rust, native wheel, and SDK conformance jobs are present locally and in the workflow; browser, license, multi-platform wheel, and proxy conformance gates remain."
+    },
+    {
+      "id": "legal_and_product_docs",
+      "area": "product",
+      "status": "partial",
+      "implemented": [
+        "PRD, TRD, deployment, operations, SDK, demo, and ADR documents"
+      ],
+      "missing": [
+        "product-specific privacy policy",
+        "terms of service",
+        "acceptable use policy",
+        "subprocessor and retention disclosures",
+        "final public marketing/docs information architecture"
+      ]
+    }
+  ],
+  "backend_hardening": {
+    "status": "verified_local_scope",
+    "evidence": [
+      "backend/services/assignment_queue.py",
+      "backend/services/redis_manager.py",
+      "backend/db/analytics.py",
+      "backend/security/openbao_control_plane_audit.py",
+      "backend/routers/admin.py",
+      "backend/tests/test_backend_hardening.py"
+    ],
+    "repairs": [
+      "same-tenant active membership validation before reassignment",
+      "non-local Redis fail-closed behavior for session, key-value, and legacy SIEM state",
+      "sanitized public metrics and control-plane broker errors",
+      "bounded user listings and audit exports with validated export windows"
+    ],
+    "focused_result": "46 passed, 5 skipped, 0 failed",
+    "full_backend_result": "301 passed, 100 skipped, 0 failed, 42 warnings",
+    "external_limitations": [
+      "production and managed-service verification was not performed",
+        "distributed revocation remains bounded by the existing process-local/configuration contract",
+        "Render and managed-service behavior remain externally unverified"
+    ]
+  },
+  "preservation_constraints": [
+    "Do not change production credentials or environment variables.",
+    "Do not mutate the production database, delete incidents, register policies, or disable RLS.",
+    "Do not commit, push, merge, or deploy during this transformation pass.",
+    "Do not delete or overwrite existing untracked user files.",
+    "Do not claim production readiness until all required milestones and release gates pass."
+  ],
+  "next_milestones": [
+    "Provision disposable PostgreSQL, Redis, and OpenBao CI services and re-run the 95 skipped integration nodes, including policy RLS/concurrency gates.",
+    "Add H2.7 PostgreSQL/HTTP/process and native SDK suites to the CI release gate.",
+    "Complete Rust evidence WAL/checkpoint/tombstone contracts and crash-recovery tests.",
+    "Complete public SDK policy loading, wheel matrix, and proxy conformance/isolation tests.",
+    "Complete developer application detail, credential lifecycle, and event activity views.",
+    "Add frontend unit/browser tests and license audit gates.",
+    "Only after local gates pass, request explicit approval for any commit, push, or deployment."
+  ]
+}

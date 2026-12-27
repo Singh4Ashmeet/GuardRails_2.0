@@ -1,6 +1,6 @@
 # ADR-0004: Risk-Based Evidence Durability, Hash Chaining & Key Custody
 
-**Status:** Proposed  
+**Status:** Accepted — existing hash-chain slice retained; full ledger in progress
 **Date:** 2026-12-04
 
 ## Context

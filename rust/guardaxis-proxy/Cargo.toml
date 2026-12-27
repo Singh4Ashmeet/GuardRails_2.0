@@ -1,0 +1,23 @@
+[package]
+name = "guardaxis-proxy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Authenticated local HTTP proxy for the GuardAxis Rust core"
+
+[dependencies]
+axum = "0.8"
+base64.workspace = true
+ed25519-dalek.workspace = true
+guardaxis-core = { path = "../guardaxis-core" }
+http-body-util = "0.1"
+serde.workspace = true
+serde_json.workspace = true
+subtle = "2.6"
+thiserror.workspace = true
+time.workspace = true
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["limit", "timeout"] }
+tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "signal", "net"] }
+

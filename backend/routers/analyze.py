@@ -35,10 +35,10 @@ from backend.pipeline.llm_classifier import LLMClassifier, LLMResult
 from backend.pipeline.output_guardrails import OutputGuardrails
 from backend.pipeline.preprocessor import Preprocessor, sanitize_text_input
 from backend.pipeline.risk_taxonomy import RiskTaxonomy
-from backend.pipeline.rules_engine import PolicyEngine
 from backend.pipeline.signal_extractor import SignalExtractor
 from backend.security.auth import RoleContext, require_api_key
 from backend.security.rate_limiter import rate_limiter
+from backend.services.policy_runtime import policy_runtime
 from backend.services.redis_manager import redis_manager
 from backend.services.assignment_queue import assignment_queue
 from backend.services.circuit_breaker import llm_circuit_breaker
@@ -51,7 +51,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(dependencies=[Depends(require_api_key)])
 PREPROCESSOR = Preprocessor()
 SIGNAL_EXTRACTOR = SignalExtractor()
-POLICY_ENGINE = PolicyEngine()
+POLICY_ENGINE = policy_runtime.snapshot().engine
 DECISION_AGGREGATOR = DecisionAggregator()
 CONVERSATION_ANALYZER = ConversationAnalyzer(
     max_conversations=settings.CONVERSATION_STATE_MAX_CONVERSATIONS
@@ -164,6 +164,8 @@ class AnalyzeResponse(BaseModel):
     assigned_to: str | None = None
     domain_profile: str = settings.DOMAIN_PACK
     policy_version: str = settings.GUARDRAIL_POLICY_VERSION
+    policy_digest: str = ""
+    policy_generation: int | None = None
     signal_pack_version: str = settings.SIGNAL_PACK_VERSION
     risk_taxonomy_version: str = settings.RISK_TAXONOMY_VERSION
     taxonomy_categories: list[str] = Field(default_factory=list)
@@ -175,6 +177,8 @@ class AnalyzeResponse(BaseModel):
     output_reasons: list[str] = Field(default_factory=list)
     user_message_redactions: list[str] = Field(default_factory=list)
     guardrail_report: dict[str, object] = Field(default_factory=dict)
+    evidence_status: str = "DURABLE"
+    failure_category: str = ""
 
 
 VERDICT_MESSAGES = {
@@ -263,6 +267,8 @@ def _build_response(
         request_id=verdict_result.request_id,
         domain_profile=verdict_result.domain_profile,
         policy_version=verdict_result.policy_version,
+        policy_digest=verdict_result.policy_digest,
+        policy_generation=verdict_result.policy_generation,
         signal_pack_version=verdict_result.signal_pack_version,
         risk_taxonomy_version=verdict_result.risk_taxonomy_version,
         conversation_risk_score=verdict_result.conversation_risk_score,
@@ -286,6 +292,8 @@ def _build_response(
         output_reasons=verdict_result.output_reasons,
         user_message_redactions=verdict_result.user_message_redactions,
         guardrail_report=verdict_result.guardrail_report,
+        evidence_status=verdict_result.evidence_status,
+        failure_category=verdict_result.failure_category,
         assignment_id=assignment_id,
         assignment_status=assignment_status,
         assigned_to=assigned_to,
@@ -297,6 +305,68 @@ def _assignment_priority(verdict_result: VerdictResult) -> int:
     if verdict_result.verdict == "BLOCK":
         priority += settings.ASSIGNMENT_PRIORITY_BLOCK_BONUS
     return min(priority, 100)
+
+
+async def _persist_analysis_failure_evidence(
+    db: AsyncSession,
+    *,
+    request: AnalyzeRequest,
+    request_id: str,
+    tenant_id: str | None,
+    application_id: str | None,
+    policy_snapshot: object | None,
+    latency_ms: int,
+) -> str | None:
+    """Persist a sanitized failure decision and return its committed ID only."""
+    failure_result = VerdictResult(
+        verdict="ESCALATE",
+        score=50.0,
+        confidence=0.0,
+        tier_used=3,
+        rationale="Analysis failed; the request was escalated for safety.",
+        latency_ms=latency_ms,
+        request_id=request_id,
+        decision_source="FAIL_SAFE",
+        llm_status="system_error",
+        policy_version=getattr(policy_snapshot, "version", settings.GUARDRAIL_POLICY_VERSION),
+        policy_digest=getattr(policy_snapshot, "digest", ""),
+        policy_generation=getattr(policy_snapshot, "generation", None),
+        evidence_status="DURABLE",
+        failure_category="ANALYSIS_FAILURE",
+        user_message="For your security, this request is being reviewed.",
+        reasoning_trace=["Unhandled analysis failure triggered the fail-safe ESCALATE path."],
+    )
+    audit_request = SimpleNamespace(conv_id=request.conv_id, history=request.history)
+    try:
+        audit_id = await write_audit_entry(
+            db,
+            failure_result,
+            audit_request,
+            **filter_supported_kwargs(
+                write_audit_entry,
+                tenant_id=tenant_id,
+                application_id=application_id,
+            ),
+        )
+        await db.commit()
+        return audit_id
+    except Exception as exc:
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        runtime_metrics.increment("audit_failures")
+        log_event(
+            logger,
+            logging.ERROR,
+            "analysis_failure_evidence_unavailable",
+            conv_id=request.conv_id,
+            request_id=request_id,
+            tenant_id=tenant_id,
+            application_id=application_id,
+            error=type(exc).__name__,
+        )
+        return None
 
 
 @router.post("/analyze", response_model=AnalyzeResponse)
@@ -319,6 +389,7 @@ async def analyze_message(
     assignment_id: str | None = None
     assignment_status: str | None = None
     assigned_to: str | None = None
+    policy_snapshot = None
 
     tenant_id = identity.tenant_id
     application_id = identity.application_id
@@ -367,6 +438,11 @@ async def analyze_message(
             )
 
         client_history = [turn.model_dump() for turn in request.history]
+        policy_snapshot = policy_runtime.snapshot()
+        if not policy_snapshot.enforcement_available or not policy_snapshot.engine.available:
+            raise RuntimeError("enforcement_policy_unavailable")
+        if not SIGNAL_EXTRACTOR.available:
+            raise RuntimeError("enforcement_signals_unavailable")
         history = await fetch_conversation_history(
             db,
             request.conv_id,
@@ -385,6 +461,7 @@ async def analyze_message(
             history_fingerprint=history_fingerprint,
             tenant_id=tenant_id,
             application_id=application_id,
+            policy_identity=policy_snapshot.cache_identity,
         )
 
         cached_bundle = analysis_cache.get(cache_key)
@@ -399,7 +476,9 @@ async def analyze_message(
             verdict_result.request_id = request_id
             verdict_result.latency_ms = int((time.perf_counter() - start_time) * 1000)
             verdict_result.domain_profile = verdict_result.domain_profile or settings.DOMAIN_PACK
-            verdict_result.policy_version = verdict_result.policy_version or settings.GUARDRAIL_POLICY_VERSION
+            verdict_result.policy_version = verdict_result.policy_version or policy_snapshot.version
+            verdict_result.policy_digest = verdict_result.policy_digest or policy_snapshot.digest
+            verdict_result.policy_generation = policy_snapshot.generation
             verdict_result.signal_pack_version = verdict_result.signal_pack_version or settings.SIGNAL_PACK_VERSION
             verdict_result.risk_taxonomy_version = (
                 verdict_result.risk_taxonomy_version or settings.RISK_TAXONOMY_VERSION
@@ -418,7 +497,7 @@ async def analyze_message(
             )
         else:
             signals = SIGNAL_EXTRACTOR.extract(processed, history)
-            rules_result = POLICY_ENGINE.check(processed, signals)
+            rules_result = policy_snapshot.engine.check(processed, signals)
             conversation_result = CONVERSATION_ANALYZER.analyze(
                 request.conv_id,
                 signals.active_signals,
@@ -449,6 +528,7 @@ async def analyze_message(
                     LLM_CLASSIFIER,
                     processed,
                     signals,
+                    runtime_config=policy_snapshot.decision_config,
                 )
 
             total_latency = int((time.perf_counter() - start_time) * 1000)
@@ -458,11 +538,12 @@ async def analyze_message(
                 rules_result,
                 total_latency,
                 conversation=conversation_result,
+                runtime_config=policy_snapshot.decision_config,
             )
             verdict_result.request_id = request_id
             verdict_result.cache_hit = False
             signal_explanations = SIGNAL_EXTRACTOR.explain(signals.active_signals)
-            rule_descriptions = POLICY_ENGINE.explain(rules_result.fired_rules)
+            rule_descriptions = policy_snapshot.engine.explain(rules_result.fired_rules)
             runtime_metrics.increment(
                 f"llm_provider_{(llm_result.provider or 'unknown').lower()}_calls"
             )
@@ -504,7 +585,9 @@ async def analyze_message(
             )
 
             verdict_result.domain_profile = settings.DOMAIN_PACK
-            verdict_result.policy_version = settings.GUARDRAIL_POLICY_VERSION
+            verdict_result.policy_version = policy_snapshot.version
+            verdict_result.policy_digest = policy_snapshot.digest
+            verdict_result.policy_generation = policy_snapshot.generation
             verdict_result.signal_pack_version = settings.SIGNAL_PACK_VERSION
             verdict_result.risk_taxonomy_version = settings.RISK_TAXONOMY_VERSION
             verdict_result.taxonomy_categories = list(taxonomy_result.categories)
@@ -702,19 +785,32 @@ async def analyze_message(
             error=type(exc).__name__,
             latency_ms=latency_ms,
         )
-        return AnalyzeResponse(
+        failure_audit_id = await _persist_analysis_failure_evidence(
+            db,
+            request=request,
+            request_id=request_id,
+            tenant_id=tenant_id,
+            application_id=application_id,
+            policy_snapshot=policy_snapshot,
+            latency_ms=latency_ms,
+        )
+        evidence_status = "DURABLE" if failure_audit_id else "UNAVAILABLE"
+        failure_response = AnalyzeResponse(
             verdict="ESCALATE",
             score=50.0,
             confidence=0.0,
             signals_triggered=[],
             rules_fired=[],
-            rationale=f"System error; message escalated for safety: {type(exc).__name__}",
+            rationale="Analysis failed; the request was escalated for safety.",
             tier_used=3,
             latency_ms=latency_ms,
-            audit_id="aud_error",
+            audit_id=failure_audit_id or "",
             message_to_user="For your security, this request is being reviewed.",
             timestamp_utc=datetime.now(timezone.utc).isoformat(),
             request_id=request_id,
+            policy_version=getattr(policy_snapshot, "version", settings.GUARDRAIL_POLICY_VERSION),
+            policy_digest=getattr(policy_snapshot, "digest", ""),
+            policy_generation=getattr(policy_snapshot, "generation", None),
             conversation_risk_score=0,
             attack_stage="RECON",
             decision_source="FAIL_SAFE",
@@ -729,4 +825,17 @@ async def analyze_message(
             assignment_id=None,
             assignment_status=None,
             assigned_to=None,
+            evidence_status=evidence_status,
+            failure_category="ANALYSIS_FAILURE",
+        )
+        if failure_audit_id:
+            failure_response.rationale = "Analysis failed; the request was escalated for safety."
+            return failure_response
+        failure_response.rationale = (
+            "Analysis could not be completed; the request remains escalated, "
+            "but audit storage is temporarily unavailable."
+        )
+        return JSONResponse(
+            status_code=503,
+            content=failure_response.model_dump(mode="json"),
         )

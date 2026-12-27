@@ -61,6 +61,21 @@ _SUPPORTED_MODES = frozenset(
 )
 
 
+@dataclass(frozen=True, slots=True)
+class TrustedPolicyKey:
+    """Public trust metadata for one Ed25519 policy signing key.
+
+    The existing ``key_id=base64url`` environment format remains supported.
+    Callers that need a bounded trust window may provide this typed value from
+    a secret/configuration adapter; private key material is never accepted.
+    """
+
+    public_key: bytes | str
+    not_before: datetime | None = None
+    expires_at: datetime | None = None
+    algorithm: str = _SUPPORTED_SIGNATURE_ALGORITHM
+
+
 def _freeze(value: Any) -> Any:
     if isinstance(value, Mapping):
         return MappingProxyType({str(key): _freeze(item) for key, item in value.items()})
@@ -159,6 +174,8 @@ def _parse_bundle_bytes(raw: bytes) -> dict[str, Any]:
             object_pairs_hook=_pairs,
             parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)),
         )
+    except FailurePolicyError:
+        raise
     except (UnicodeError, ValueError, json.JSONDecodeError) as exc:
         raise FailurePolicyError("corrupt_bundle") from exc
     if not isinstance(parsed, dict):
@@ -277,16 +294,26 @@ class FailurePolicyRegistry:
 
     def __init__(
         self,
-        trusted_keys: Mapping[str, bytes | str],
+        trusted_keys: Mapping[str, bytes | str | TrustedPolicyKey],
         *,
         revoked_keys: set[str] | frozenset[str] = frozenset(),
         on_fallback: Callable[[str], None] | None = None,
     ) -> None:
         self._trusted_keys: dict[str, bytes] = {}
+        self._trusted_key_metadata: dict[str, TrustedPolicyKey] = {}
         for key, value in trusted_keys.items():
             if not isinstance(key, str) or not _KEY_ID_RE.fullmatch(key):
                 raise FailurePolicyError("invalid_key_id")
-            self._trusted_keys[key] = _decode_public_key(value)
+            metadata = value if isinstance(value, TrustedPolicyKey) else TrustedPolicyKey(value)
+            if metadata.algorithm != _SUPPORTED_SIGNATURE_ALGORITHM:
+                raise FailurePolicyError("unsupported_signature_algorithm")
+            for boundary in (metadata.not_before, metadata.expires_at):
+                if boundary is not None and boundary.tzinfo is None:
+                    raise FailurePolicyError("invalid_trust_key_window")
+            if metadata.not_before and metadata.expires_at and metadata.not_before >= metadata.expires_at:
+                raise FailurePolicyError("invalid_trust_key_window")
+            self._trusted_keys[key] = _decode_public_key(metadata.public_key)
+            self._trusted_key_metadata[key] = metadata
         self._revoked_keys = frozenset(revoked_keys)
         self._on_fallback = on_fallback
         self._lock = RLock()
@@ -298,7 +325,7 @@ class FailurePolicyRegistry:
 
     def _fallback_snapshot(self, now: datetime) -> FailurePolicySnapshot:
         active = self._active
-        if active is not None and active.expires_at > now:
+        if active is not None and active.expires_at > now and self._key_is_valid(active.key_id, now):
             return active
         return FailurePolicySnapshot(
             version=0,
@@ -307,11 +334,34 @@ class FailurePolicyRegistry:
             key_id="compiled-in-baseline",
         )
 
+    def _key_is_valid(self, key_id: str, now: datetime) -> bool:
+        """Revalidate the active bundle's trust state on every snapshot read."""
+        if key_id in self._revoked_keys or key_id not in self._trusted_keys:
+            return False
+        metadata = self._trusted_key_metadata[key_id]
+        if metadata.not_before and now < metadata.not_before.astimezone(timezone.utc):
+            return False
+        if metadata.expires_at and now >= metadata.expires_at.astimezone(timezone.utc):
+            return False
+        return True
+
+    def revoke_key(self, key_id: str) -> None:
+        """Atomically apply local revocation to future operational snapshots."""
+        with self._lock:
+            self._revoked_keys = frozenset((*self._revoked_keys, str(key_id)))
+
     def _emit_fallback(self, reason: str) -> None:
         if self._on_fallback is not None:
             self._on_fallback(reason)
 
-    def _validate_bundle(self, bundle: Mapping[str, Any], now: datetime) -> FailurePolicySnapshot:
+    def _validate_bundle(
+        self,
+        bundle: Mapping[str, Any],
+        now: datetime,
+        *,
+        expected_tenant_id: str | None = None,
+        expected_application_id: str | None = None,
+    ) -> FailurePolicySnapshot:
         if not isinstance(bundle, Mapping) or bundle.get("schema_version") != _SUPPORTED_SCHEMA:
             raise FailurePolicyError("unknown_schema")
         unknown_fields = set(bundle.keys()) - _SUPPORTED_BUNDLE_FIELDS
@@ -324,6 +374,21 @@ class FailurePolicyRegistry:
             raise FailurePolicyError("missing_key_id")
         if key_id in self._revoked_keys or key_id not in self._trusted_keys:
             raise FailurePolicyError("untrusted_key")
+        key_metadata = self._trusted_key_metadata[key_id]
+        if key_metadata.not_before and now < key_metadata.not_before.astimezone(timezone.utc):
+            raise FailurePolicyError("trust_key_not_yet_valid")
+        if key_metadata.expires_at and now >= key_metadata.expires_at.astimezone(timezone.utc):
+            raise FailurePolicyError("trust_key_expired")
+        scope_values = (bundle.get("tenant_id"), bundle.get("application_id"))
+        if any(value is not None for value in scope_values):
+            if not all(isinstance(value, str) and 1 <= len(value) <= 128 for value in scope_values):
+                raise FailurePolicyError("invalid_scope")
+            if expected_tenant_id is not None and bundle["tenant_id"] != expected_tenant_id:
+                raise FailurePolicyError("tenant_scope_mismatch")
+            if expected_application_id is not None and bundle["application_id"] != expected_application_id:
+                raise FailurePolicyError("application_scope_mismatch")
+        # A scoped request can accept an explicitly platform-wide legacy policy,
+        # but it can never accept a policy scoped to another principal.
         version = bundle.get("failure_policy_version")
         if isinstance(version, bool) or not isinstance(version, int) or version < 1:
             raise FailurePolicyError("invalid_version")
@@ -557,6 +622,8 @@ class DurableFailurePolicyRegistry:
         *,
         source: str = "distribution",
         now: datetime | None = None,
+        expected_tenant_id: str | None = None,
+        expected_application_id: str | None = None,
         _storage_retry: bool = False,
     ) -> ActivationResult:
         """Receive a signed artifact; network/database success never implies acceptance."""
@@ -566,7 +633,12 @@ class DurableFailurePolicyRegistry:
             if not isinstance(payload, bytes):
                 raw = _serialize_bundle(bundle)
             current_time = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-            candidate = self._registry._validate_bundle(bundle, current_time)
+            candidate = self._registry._validate_bundle(
+                bundle,
+                current_time,
+                expected_tenant_id=expected_tenant_id,
+                expected_application_id=expected_application_id,
+            )
             bundle_id = _bundle_id(bundle, raw)
         except FailurePolicyError as exc:
             await self._record_rejection(
@@ -594,6 +666,10 @@ class DurableFailurePolicyRegistry:
                             )
                             return ActivationResult(False, True, state.active_version, "bundle_digest_conflict", False)
                         if existing.verification_status in {"verified", "activated", "superseded"} and candidate.version <= state.highest_accepted_version:
+                            if existing.bundle_id == state.active_bundle_id:
+                                # Idempotent delivery must also hydrate a fresh
+                                # worker's in-memory enforcement state.
+                                self._registry._install_snapshot(candidate)
                             return ActivationResult(True, False, state.active_version, "duplicate", True)
                     if candidate.version <= state.highest_accepted_version:
                         await self._audit(
@@ -839,5 +915,6 @@ __all__ = [
     "PolicyBundleDistributor",
     "RecoveryResult",
     "StoredPolicyBundle",
+    "TrustedPolicyKey",
     "canonical_failure_policy_payload",
 ]

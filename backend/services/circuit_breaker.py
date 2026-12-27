@@ -4,6 +4,7 @@ Graceful LLM circuit breaker with deterministic fallbacks.
 from __future__ import annotations
 
 import logging
+import inspect
 import time
 from threading import Lock
 
@@ -81,6 +82,8 @@ class LLMCircuitBreaker:
         classifier: LLMClassifier,
         processed: ProcessedMessage,
         signals: SignalResult,
+        *,
+        runtime_config: object | None = None,
     ) -> LLMResult:
         """Call the LLM if healthy, otherwise return a safe fallback."""
         if self._should_short_circuit():
@@ -88,7 +91,13 @@ class LLMCircuitBreaker:
             return self._fallback("LLM_CIRCUIT_OPEN")
 
         start = time.perf_counter()
-        result = await classifier.classify(processed, signals)
+        classifier_kwargs: dict[str, object] = {}
+        try:
+            if "runtime_config" in inspect.signature(classifier.classify).parameters:
+                classifier_kwargs["runtime_config"] = runtime_config
+        except (TypeError, ValueError):
+            pass
+        result = await classifier.classify(processed, signals, **classifier_kwargs)
         latency_ms = int((time.perf_counter() - start) * 1000)
         result.latency_ms = max(result.latency_ms, latency_ms)
 

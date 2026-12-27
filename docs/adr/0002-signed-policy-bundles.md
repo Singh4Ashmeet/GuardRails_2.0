@@ -1,6 +1,6 @@
 # ADR-0002: Signed Versioned Policy Bundles with Ed25519
 
-**Status:** Proposed  
+**Status:** Accepted — verification slice implemented; distribution in progress
 **Date:** 2026-12-04
 
 ## Context
@@ -29,3 +29,13 @@ Compile central mandatory baselines and constrained local overlays into canonica
 
 ## Verification Strategy
 - Negative tests for tampered bundles, wrong `tenant_id`/`application_id`, expired bundles, `policy_version <= active_version` rollback, and `REVOKED`/`COMPROMISED` keys.
+
+## H2 scope reconciliation
+
+The H2 Failure Policy Registry is the platform-wide operational dependency
+policy store defined by migration `0017` and `PHASE_2_REQUIREMENTS.md`. Its
+singleton active/LKG state is not tenant-owned policy storage. Optional
+`tenant_id` and `application_id` fields in the signed envelope are consumer
+constraints verified by enforcement instances; they do not create per-tenant
+registry state. Application-specific detection/security policy binding remains
+a separate product capability and is not claimed as implemented by H2.

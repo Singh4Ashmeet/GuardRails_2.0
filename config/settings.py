@@ -38,6 +38,9 @@ class Settings(BaseSettings):
 
     # Core / Runtime
     APP_VERSION: str = "0.3.0"
+    # Render exposes RENDER_GIT_COMMIT for Git-backed deployments. Keep an
+    # explicit override for other build systems, without exposing secrets.
+    BUILD_COMMIT_SHA: str = ""
     ENVIRONMENT: str = "development"
     LOG_LEVEL: str = "INFO"
     REQUEST_ID_HEADER: str = "x-request-id"
@@ -157,6 +160,11 @@ class Settings(BaseSettings):
     @property
     def cors_origins(self) -> list[str]:
         return _parse_csv(self.ALLOWED_CORS_ORIGINS)
+
+    @property
+    def build_commit(self) -> str:
+        """Return the non-secret source revision associated with this process."""
+        return self.BUILD_COMMIT_SHA.strip() or os.environ.get("RENDER_GIT_COMMIT", "").strip() or "unknown"
 
     @property
     def effective_api_keys(self) -> set[str]:

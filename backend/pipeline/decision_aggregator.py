@@ -43,6 +43,8 @@ class VerdictResult:
     llm_transport: str = ""
     domain_profile: str = ""
     policy_version: str = ""
+    policy_digest: str = ""
+    policy_generation: int | None = None
     signal_pack_version: str = ""
     risk_taxonomy_version: str = ""
     taxonomy_categories: list[str] = field(default_factory=list)
@@ -52,6 +54,8 @@ class VerdictResult:
     user_message: str = ""
     user_message_redactions: list[str] = field(default_factory=list)
     guardrail_report: dict[str, object] = field(default_factory=dict)
+    evidence_status: str = "DURABLE"
+    failure_category: str = ""
 
 
 class DecisionAggregator:
@@ -64,6 +68,7 @@ class DecisionAggregator:
         rules: RuleResult,
         total_latency_ms: int,
         conversation: ConversationResult | None = None,
+        runtime_config: object | None = None,
     ) -> VerdictResult:
         """Aggregate all pipeline outputs into a final verdict."""
         result = VerdictResult(
@@ -80,6 +85,23 @@ class DecisionAggregator:
             result.conversation_risk_score = conversation.risk_score
             result.attack_stage = conversation.attack_stage
             result.conversation_reasons = list(conversation.reasons)
+
+        if not getattr(signals, "available", True) or not getattr(rules, "available", True):
+            result.verdict = "BLOCK"
+            result.score = 100.0
+            result.confidence = 1.0
+            result.tier_used = 3
+            result.decision_source = "ENFORCEMENT_UNAVAILABLE"
+            result.llm_status = "enforcement_unavailable"
+            result.failure_category = "ENFORCEMENT_UNAVAILABLE"
+            result.reasoning_trace.append(
+                "Required enforcement configuration was unavailable; request blocked."
+            )
+            result.rationale = "Enforcement configuration is unavailable; request blocked for safety."
+            result.output_action = "BLOCK"
+            result.output_reasons = ["Required enforcement configuration is unavailable."]
+            result.user_message = "For your security, this request is being reviewed."
+            return result
 
         result.reasoning_trace.append(
             "Rules verdict="
@@ -107,9 +129,9 @@ class DecisionAggregator:
                 f"LLM unavailable; falling back to deterministic signal score {signal_score_100:.1f}."
             )
 
-            if signal_score_100 >= settings.BLOCK_THRESHOLD:
+            if signal_score_100 >= getattr(runtime_config, "block_threshold", settings.BLOCK_THRESHOLD):
                 result.verdict = "BLOCK"
-            elif signal_score_100 >= settings.ESCALATE_THRESHOLD:
+            elif signal_score_100 >= getattr(runtime_config, "escalate_threshold", settings.ESCALATE_THRESHOLD):
                 result.verdict = "ESCALATE"
             elif signals.has_critical:
                 result.verdict = "ESCALATE"
@@ -138,9 +160,9 @@ class DecisionAggregator:
             f"Composite={composite:.1f} from llm={llm_contribution:.1f}, signals={signal_contribution:.1f}, rules={rule_contribution:.1f}."
         )
 
-        if composite >= settings.BLOCK_THRESHOLD:
+        if composite >= getattr(runtime_config, "block_threshold", settings.BLOCK_THRESHOLD):
             result.verdict = "BLOCK"
-        elif composite >= settings.ESCALATE_THRESHOLD:
+        elif composite >= getattr(runtime_config, "escalate_threshold", settings.ESCALATE_THRESHOLD):
             result.verdict = "ESCALATE"
         elif signals.has_critical:
             result.verdict = "ESCALATE"

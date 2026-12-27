@@ -30,6 +30,7 @@ from backend.db.models import (
 from backend.main import app, validate_runtime_safety
 from backend.security.passwords import hash_password
 from backend.services.compliance_export import compliance_exporter
+from backend.services import policy_runtime as policy_runtime_module
 from config.settings import settings
 
 
@@ -51,7 +52,15 @@ def _setup_sqlite_db(tmp_path: Path):
     return engine, session_factory, _override_db
 
 
-def _provision_user(session_factory, *, email: str, password: str, role: str, org_slug: str = "guardaxis-test") -> str:
+def _provision_user(
+    session_factory,
+    *,
+    email: str,
+    password: str,
+    role: str,
+    org_slug: str = "guardaxis-test",
+    is_platform_admin: bool = False,
+) -> str:
     async def _create() -> str:
         from sqlalchemy import select as sa_select
 
@@ -81,6 +90,7 @@ def _provision_user(session_factory, *, email: str, password: str, role: str, or
                 team="guardaxis",
                 status="active",
                 is_active=True,
+                is_platform_admin=is_platform_admin,
             )
             session.add(user)
             await session.flush()
@@ -198,7 +208,13 @@ def test_per_endpoint_rbac_and_object_ownership(tmp_path, client):
 
 def test_put_admin_rules_schema_validation(tmp_path, client):
     engine, session_factory, override = _setup_sqlite_db(tmp_path)
-    _provision_user(session_factory, email="admin@g.local", password="AdminPassword!1", role="ADMIN")
+    _provision_user(
+        session_factory,
+        email="admin@g.local",
+        password="AdminPassword!1",
+        role="ADMIN",
+        is_platform_admin=True,
+    )
     client.app.dependency_overrides[get_db] = override
     rules_file = Path("config/rules.yaml")
     original_rules = rules_file.read_text(encoding="utf-8")
@@ -541,7 +557,13 @@ def test_redos_validation_and_bounded_evaluation(tmp_path, client):
     from backend.pipeline.signal_extractor import SignalResult
 
     engine, session_factory, override = _setup_sqlite_db(tmp_path)
-    _provision_user(session_factory, email="admin@g.local", password="AdminPassword!1", role="ADMIN")
+    _provision_user(
+        session_factory,
+        email="admin@g.local",
+        password="AdminPassword!1",
+        role="ADMIN",
+        is_platform_admin=True,
+    )
     client.app.dependency_overrides[get_db] = override
     rules_file = Path("config/rules.yaml")
     original_rules = rules_file.read_text(encoding="utf-8")
@@ -589,13 +611,20 @@ def test_redos_validation_and_bounded_evaluation(tmp_path, client):
 
 def test_admin_config_atomic_validation(tmp_path, client):
     engine, session_factory, override = _setup_sqlite_db(tmp_path)
-    _provision_user(session_factory, email="admin@g.local", password="AdminPassword!1", role="ADMIN")
+    _provision_user(
+        session_factory,
+        email="admin@g.local",
+        password="AdminPassword!1",
+        role="ADMIN",
+        is_platform_admin=True,
+    )
     client.app.dependency_overrides[get_db] = override
 
     orig_timeout = settings.LLM_TIMEOUT_SECONDS
     orig_pass = settings.PASS_THRESHOLD
     orig_escalate = settings.ESCALATE_THRESHOLD
     orig_block = settings.BLOCK_THRESHOLD
+    orig_policy_snapshot = policy_runtime_module.policy_runtime.snapshot()
 
     try:
         t_admin = client.post("/auth/login", json={"organization_slug": "guardaxis-test", "email": "admin@g.local", "password": "AdminPassword!1"}).json()["session_token"]
@@ -627,6 +656,7 @@ def test_admin_config_atomic_validation(tmp_path, client):
         object.__setattr__(settings, "PASS_THRESHOLD", orig_pass)
         object.__setattr__(settings, "ESCALATE_THRESHOLD", orig_escalate)
         object.__setattr__(settings, "BLOCK_THRESHOLD", orig_block)
+        policy_runtime_module.policy_runtime._snapshot = orig_policy_snapshot
         asyncio.run(engine.dispose())
 
 

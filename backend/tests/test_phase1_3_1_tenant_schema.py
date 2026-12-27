@@ -379,9 +379,38 @@ def test_postgres_migration_and_composite_constraints_when_configured(monkeypatc
         command.upgrade(cfg, "0003_phase1_3_tenant_schema")
         inspector = inspect(engine)
         tables = set(inspector.get_table_names())
-        for table_name, table_obj in Base.metadata.tables.items():
+
+        # This assertion is intentionally scoped to the schema owned by
+        # revision 0003.  Base.metadata describes the current head, so it also
+        # contains tables introduced by later revisions (OpenBao bindings,
+        # control-plane authorization, retention, and failure-policy state)
+        # and audit-event columns introduced by 0008.  Comparing the entire
+        # current model to a historical revision made this live PostgreSQL
+        # check fail even when 0003 itself was correct.
+        phase_13_tables = {
+            "conversations",
+            "messages",
+            "audit_log",
+            "analyst_actions",
+            "analysts",
+            "user_roles",
+            "conversation_assignments",
+            "analyst_sessions",
+            "audit_events",
+            "organizations",
+            "applications",
+            "application_api_keys",
+            "organization_memberships",
+        }
+        assert phase_13_tables <= tables
+        later_audit_columns = {"audit_scope", "chain_version", "chain_seq"}
+        for table_name in phase_13_tables:
+            table_obj = Base.metadata.tables[table_name]
             assert table_name in tables
-            assert {c.name for c in table_obj.columns} == {c["name"] for c in inspector.get_columns(table_name)}
+            expected_columns = {c.name for c in table_obj.columns}
+            if table_name == "audit_events":
+                expected_columns -= later_audit_columns
+            assert expected_columns == {c["name"] for c in inspector.get_columns(table_name)}
 
         # 5. Existing legacy records remain intact with NULL tenant_id
         with engine.connect() as conn:

@@ -169,6 +169,9 @@ async def collect_metrics_payload(
             "metrics_collection_failed",
             error=type(exc).__name__,
         )
-        payload["error"] = str(exc)
+        # The exception is already represented in structured server logs.
+        # Never return driver, hostname, SQL, or credential-bearing details to
+        # an authenticated metrics consumer.
+        payload["error"] = "metrics_unavailable"
 
     return payload

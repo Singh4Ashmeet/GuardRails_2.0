@@ -31,11 +31,13 @@ from backend.db.models import (
 )
 from backend.middleware.auth import require_operator_identity
 from backend.middleware.rbac import RoleContext, require_any_role, validate_role, validate_roles
+from backend.routers.control_plane import require_platform_admin
 from backend.security.passwords import hash_password
 from backend.services.compliance_export import compliance_exporter
 from backend.services.openbao_client import OpenBaoError
 from backend.services.circuit_breaker import llm_circuit_breaker
 from backend.services.metric_collector import metric_collector
+from backend.services.policy_runtime import PolicyConflictError, policy_runtime
 from backend.services.redis_manager import SessionStoreUnavailableError, redis_manager
 from backend.services.siem_forwarder import (
     QueueSaturatedError,
@@ -50,6 +52,29 @@ router = APIRouter(prefix="/admin", tags=["admin"])
 
 _ADMIN_ADVISORY_LOCK_KEY = 72839104
 _SQLITE_ADMIN_MUTATION_LOCK = asyncio.Lock()
+_MAX_EXPORT_WINDOW = timedelta(days=366)
+_MAX_USER_LIST_SIZE = 1000
+_MAX_AUDIT_EXPORT_ROWS = 10000
+
+
+def _parse_export_datetime(raw: str | None, *, field_name: str, default: datetime) -> datetime:
+    if raw is None:
+        return default
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"{field_name} must be a valid ISO-8601 timestamp.") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _validate_export_window(start: datetime, end: datetime) -> tuple[datetime, datetime]:
+    if end < start:
+        raise HTTPException(status_code=422, detail="end_date must be after start_date.")
+    if end - start > _MAX_EXPORT_WINDOW:
+        raise HTTPException(status_code=422, detail="Export window must not exceed 366 days.")
+    return start, end
 
 
 @asynccontextmanager
@@ -172,6 +197,7 @@ class RuleUpdateRequest(BaseModel):
     """Update the policy rules YAML."""
 
     yaml_text: str = Field(..., min_length=1)
+    expected_policy_generation: int | None = Field(default=None, ge=1)
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -183,6 +209,7 @@ class ConfigUpdateRequest(BaseModel):
     block_threshold: int | None = Field(default=None, ge=0, le=100)
     siem_enabled: bool | None = None
     siem_splunk_hec_url: str | None = Field(default=None, max_length=500)
+    expected_policy_generation: int | None = Field(default=None, ge=1)
 
 
 async def _require_tenant_analyst_for_mutation(
@@ -225,6 +252,7 @@ async def _require_tenant_analyst_for_mutation(
 
 @router.get("/users")
 async def list_users(
+    limit: int = Query(default=200, ge=1, le=_MAX_USER_LIST_SIZE),
     actor: RoleContext = Depends(require_any_role("ADMIN")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
@@ -235,6 +263,7 @@ async def list_users(
         .join(OrganizationMembership, OrganizationMembership.analyst_id == AnalystUser.id)
         .where(OrganizationMembership.tenant_id == actor.tenant_id)
         .order_by(AnalystUser.email.asc())
+        .limit(limit)
     )
     result = await db.execute(stmt)
     users = result.scalars().all()
@@ -476,10 +505,13 @@ async def list_roles(_: RoleContext = Depends(require_any_role("ADMIN"))):
 
 @router.get("/config")
 async def get_config(_: RoleContext = Depends(require_any_role("ADMIN"))):
+    snapshot = policy_runtime.snapshot()
     return {
         "app_version": settings.APP_VERSION,
         "domain_pack": settings.DOMAIN_PACK,
-        "guardrail_policy_version": settings.GUARDRAIL_POLICY_VERSION,
+        "guardrail_policy_version": snapshot.version,
+        "guardrail_policy_digest": snapshot.digest,
+        "policy_generation": snapshot.generation,
         "signal_pack_version": settings.SIGNAL_PACK_VERSION,
         "risk_taxonomy_version": settings.RISK_TAXONOMY_VERSION,
         "llm_provider": settings.LLM_PROVIDER,
@@ -498,7 +530,7 @@ async def get_config(_: RoleContext = Depends(require_any_role("ADMIN"))):
 @router.put("/config")
 async def update_config(
     payload: ConfigUpdateRequest,
-    identity: RoleContext = Depends(require_any_role("ADMIN")),
+    identity: RoleContext = Depends(require_platform_admin),
 ):
     updates: dict[str, object] = {}
     mapping = {
@@ -514,16 +546,15 @@ async def update_config(
         if value is not None:
             updates[setting_name] = value
 
-    if updates:
-        candidate_data = settings.model_dump()
-        candidate_data.update(updates)
-        try:
-            type(settings).model_validate(candidate_data)
-        except (ValidationError, ValueError) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-        for setting_name, value in updates.items():
-            setattr(settings, setting_name, value)
+    try:
+        snapshot = policy_runtime.activate_config(
+            updates=updates,
+            expected_generation=payload.expected_policy_generation,
+        )
+    except PolicyConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (ValidationError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     log_event(
         logger,
@@ -531,8 +562,16 @@ async def update_config(
         "runtime_config_updated",
         analyst_id=identity.analyst_id,
         updates=updates,
+        policy_generation=snapshot.generation,
+        policy_digest=snapshot.digest,
     )
-    return {"success": True, "updates": updates}
+    return {
+        "success": True,
+        "updates": updates,
+        "policy_generation": snapshot.generation,
+        "policy_version": snapshot.version,
+        "policy_digest": snapshot.digest,
+    }
 
 
 @router.get("/rules")
@@ -618,21 +657,51 @@ def _validate_rules_payload(yaml_text: str) -> list[dict[str, object]]:
 @router.put("/rules")
 async def update_rules(
     payload: RuleUpdateRequest,
-    actor: RoleContext = Depends(require_any_role("ADMIN")),
+    actor: RoleContext = Depends(require_platform_admin),
 ):
     validated_rules = _validate_rules_payload(payload.yaml_text)
-    Path("config/rules.yaml").write_text(payload.yaml_text, encoding="utf-8")
-    log_event(logger, logging.WARNING, "rules_updated", analyst_id=actor.analyst_id, rule_count=len(validated_rules))
-    return {"success": True, "rule_count": len(validated_rules)}
+    try:
+        snapshot = policy_runtime.activate_rules(
+            yaml_text=payload.yaml_text,
+            rule_definitions=validated_rules,
+            path=Path("config/rules.yaml"),
+            expected_generation=payload.expected_policy_generation,
+        )
+    except PolicyConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Policy persistence failed; the active policy was unchanged.",
+        ) from exc
+    log_event(
+        logger,
+        logging.WARNING,
+        "rules_updated",
+        analyst_id=actor.analyst_id,
+        rule_count=len(validated_rules),
+        policy_generation=snapshot.generation,
+        policy_digest=snapshot.digest,
+    )
+    return {
+        "success": True,
+        "rule_count": len(validated_rules),
+        "policy_generation": snapshot.generation,
+        "policy_version": snapshot.version,
+        "policy_digest": snapshot.digest,
+    }
 
 
 @router.get("/system/status")
 async def system_status(_: RoleContext = Depends(require_any_role("ADMIN"))):
+    snapshot = policy_runtime.snapshot()
     return {
         "domain_pack": settings.DOMAIN_PACK,
         "versions": {
             "app": settings.APP_VERSION,
-            "policy": settings.GUARDRAIL_POLICY_VERSION,
+            "policy": snapshot.version,
+            "policy_digest": snapshot.digest,
+            "policy_generation": snapshot.generation,
             "signals": settings.SIGNAL_PACK_VERSION,
             "taxonomy": settings.RISK_TAXONOMY_VERSION,
         },
@@ -670,11 +739,15 @@ async def export_audit_report(
     start_date: str | None = Query(default=None),
     end_date: str | None = Query(default=None),
     analyst_id: str | None = Query(default=None),
+    limit: int = Query(default=5000, ge=1, le=_MAX_AUDIT_EXPORT_ROWS),
     identity: RoleContext = Depends(require_any_role("ADMIN", "AUDITOR")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
-    start = datetime.fromisoformat(start_date) if start_date else datetime.now(timezone.utc) - timedelta(days=1)
-    end = datetime.fromisoformat(end_date) if end_date else datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    start, end = _validate_export_window(
+        _parse_export_datetime(start_date, field_name="start_date", default=now - timedelta(days=1)),
+        _parse_export_datetime(end_date, field_name="end_date", default=now),
+    )
     pdf = await compliance_exporter.generate_audit_report(
         db,
         start_date=start,
@@ -696,13 +769,11 @@ async def export_evidence(
     identity: RoleContext = Depends(require_any_role("ADMIN", "AUDITOR")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
-    resolved_retention = (
-        datetime.fromisoformat(retention_until)
-        if retention_until
-        else datetime.now(timezone.utc) + timedelta(days=365)
+    resolved_retention = _parse_export_datetime(
+        retention_until,
+        field_name="retention_until",
+        default=datetime.now(timezone.utc) + timedelta(days=365),
     )
-    if resolved_retention.tzinfo is None:
-        resolved_retention = resolved_retention.replace(tzinfo=timezone.utc)
     try:
         artifact = await compliance_exporter.export_conversation_evidence(
             db,
@@ -746,16 +817,21 @@ async def export_audit_log_csv(
     end_date: str | None = Query(default=None),
     analyst_id: str | None = Query(default=None),
     conv_id: str | None = Query(default=None),
+    limit: int = Query(default=5000, ge=1, le=_MAX_AUDIT_EXPORT_ROWS),
     identity: RoleContext = Depends(require_any_role("ADMIN", "AUDITOR")),
     db: AsyncSession = Depends(get_tenant_db),
 ):
-    start = datetime.fromisoformat(start_date) if start_date else datetime.now(timezone.utc) - timedelta(days=1)
-    end = datetime.fromisoformat(end_date) if end_date else datetime.now(timezone.utc)
+    now = datetime.now(timezone.utc)
+    start, end = _validate_export_window(
+        _parse_export_datetime(start_date, field_name="start_date", default=now - timedelta(days=1)),
+        _parse_export_datetime(end_date, field_name="end_date", default=now),
+    )
     stmt = (
         select(AuditLog)
         .where(AuditLog.created_at >= start)
         .where(AuditLog.created_at <= end)
         .order_by(AuditLog.created_at.desc())
+        .limit(limit)
     )
     if identity.tenant_id is not None:
         stmt = stmt.where(AuditLog.tenant_id == identity.tenant_id)

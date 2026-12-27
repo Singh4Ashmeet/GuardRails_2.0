@@ -16,6 +16,10 @@ from backend.pipeline.preprocessor import PII_PATTERNS, ProcessedMessage
 logger = logging.getLogger(__name__)
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent.parent / "config"
+
+
+class SignalConfigurationError(ValueError):
+    """Raised when the signal pack cannot provide enforceable coverage."""
 SEQUENTIAL_PII_TYPES = {"CARD", "PHONE", "EMAIL", "ACCOUNT", "AADHAAR"}
 SENSITIVE_ENTITY_PATTERNS = (
     re.compile(r"\b(card|account|email|phone|otp|pin|digits?)\b", re.IGNORECASE),
@@ -64,56 +68,107 @@ class SignalResult:
     signal_details: dict[str, float] = field(default_factory=dict)
     signal_score: float = 0.0
     has_critical: bool = False
+    available: bool = True
+    configuration_error: str | None = None
 
 
 class SignalExtractor:
     """Extract social engineering signals from the current message plus history."""
 
-    def __init__(self) -> None:
+    def __init__(self, signals_path: Path | None = None) -> None:
         self.signals: list[SignalDefinition] = []
         self.signal_map: dict[str, SignalDefinition] = {}
+        self.signals_path = (signals_path or (CONFIG_DIR / "signals.yaml")).resolve()
+        self.available = True
+        self.configuration_error: str | None = None
         self._load_signals()
 
     def _load_signals(self) -> None:
         """Load signal definitions from YAML once at startup."""
-        signals_path = CONFIG_DIR / "signals.yaml"
         try:
-            with open(signals_path, "r", encoding="utf-8") as handle:
+            with open(self.signals_path, "r", encoding="utf-8") as handle:
                 config = yaml.safe_load(handle) or {}
         except FileNotFoundError:
-            logger.error("Signals config not found: %s", signals_path)
+            logger.error("Signals config not found: %s", self.signals_path)
+            self.available = False
+            self.configuration_error = "signals_config_missing"
+            return
+        except yaml.YAMLError:
+            logger.exception("Signals config is malformed: %s", self.signals_path)
+            self.available = False
+            self.configuration_error = "signals_config_malformed"
             return
 
-        for signal_definition in config.get("signals", []):
-            compiled_patterns: list[re.Pattern] = []
-            for pattern_str in signal_definition.get("patterns", []):
-                try:
-                    compiled_patterns.append(
-                        re.compile(pattern_str, re.IGNORECASE | re.DOTALL)
-                    )
-                except re.error as exc:
-                    logger.warning(
-                        "Invalid regex in signal %s: %s (%s)",
-                        signal_definition.get("name"),
-                        pattern_str,
-                        exc,
-                    )
+        try:
+            if not isinstance(config, dict) or not isinstance(config.get("signals"), list) or not config["signals"]:
+                raise SignalConfigurationError("signals_list_missing_or_empty")
+            seen_names: set[str] = set()
+            for signal_definition in config["signals"]:
+                if not isinstance(signal_definition, dict):
+                    raise SignalConfigurationError("signal_entry_not_mapping")
+                required = {"name", "weight_value", "patterns"}
+                if not required.issubset(signal_definition):
+                    raise SignalConfigurationError("signal_required_field_missing")
+                name = signal_definition["name"]
+                if not isinstance(name, str) or not name.strip() or name in seen_names:
+                    raise SignalConfigurationError("signal_name_invalid_or_duplicate")
+                seen_names.add(name)
+                weight = signal_definition["weight_value"]
+                if isinstance(weight, bool) or not isinstance(weight, (int, float)) or weight <= 0:
+                    raise SignalConfigurationError("signal_weight_invalid")
+                patterns = signal_definition["patterns"]
+                if not isinstance(patterns, list) or any(not isinstance(pattern, str) for pattern in patterns):
+                    raise SignalConfigurationError("signal_patterns_invalid")
+                programmatic = signal_definition.get("programmatic", False)
+                context_window = signal_definition.get("context_window", 2)
+                if not isinstance(programmatic, bool):
+                    raise SignalConfigurationError("signal_programmatic_invalid")
+                if (
+                    isinstance(context_window, bool)
+                    or not isinstance(context_window, int)
+                    or context_window < 0
+                ):
+                    raise SignalConfigurationError("signal_context_window_invalid")
+                if not programmatic and not patterns:
+                    raise SignalConfigurationError("signal_patterns_missing")
 
-            signal = SignalDefinition(
-                name=signal_definition["name"],
-                weight_value=signal_definition["weight_value"],
-                patterns=compiled_patterns,
-                context_window=signal_definition.get("context_window", 2),
-                programmatic=signal_definition.get("programmatic", False),
-                description=signal_definition.get("description", ""),
-            )
-            self.signals.append(signal)
-            self.signal_map[signal.name] = signal
+                compiled_patterns: list[re.Pattern] = []
+                for pattern_str in patterns:
+                    try:
+                        compiled_patterns.append(
+                            re.compile(pattern_str, re.IGNORECASE | re.DOTALL)
+                        )
+                    except re.error as exc:
+                        raise SignalConfigurationError("signal_regex_invalid") from exc
+
+                self.signals.append(
+                    SignalDefinition(
+                        name=name,
+                        weight_value=float(weight),
+                        patterns=compiled_patterns,
+                        context_window=context_window,
+                        programmatic=programmatic,
+                        description=str(signal_definition.get("description", "")),
+                    )
+                )
+                self.signal_map[name] = self.signals[-1]
+        except SignalConfigurationError as exc:
+            logger.error("Signals config is not enforceable: %s", exc)
+            self.signals.clear()
+            self.signal_map.clear()
+            self.available = False
+            self.configuration_error = str(exc)
+            return
 
         logger.info("Loaded %s signal definitions", len(self.signals))
 
     def extract(self, processed: ProcessedMessage, history: list[dict]) -> SignalResult:
         """Extract active signals from a processed message and conversation history."""
+        if not self.available:
+            return SignalResult(
+                available=False,
+                configuration_error=self.configuration_error or "signals_config_unavailable",
+            )
         result = SignalResult()
         trimmed_history = history[-settings.MAX_HISTORY_TURNS :]
 

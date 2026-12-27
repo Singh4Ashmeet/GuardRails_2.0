@@ -1,6 +1,6 @@
 # ADR-0003: Hybrid RBAC/ABAC/ReBAC PDP with Fail-Closed Normalization
 
-**Status:** Proposed  
+**Status:** Accepted — normalized fail-closed slice implemented
 **Date:** 2026-12-04
 
 ## Context

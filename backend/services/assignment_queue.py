@@ -289,7 +289,39 @@ class AssignmentQueue:
         new_analyst_id: str,
         tenant_id: str | None = None,
     ) -> ConversationAssignment | None:
-        stmt = select(ConversationAssignment).where(ConversationAssignment.id == assignment_id)
+        # Reassignment is an object mutation, so validate both sides of the
+        # relationship inside the caller's tenant scope before changing the
+        # assignment.  A bare AnalystUser foreign key does not establish
+        # tenant membership by itself.
+        target_stmt = (
+            select(AnalystUser.id)
+            .join(
+                OrganizationMembership,
+                OrganizationMembership.analyst_id == AnalystUser.id,
+            )
+            .join(UserRole, UserRole.analyst_id == AnalystUser.id)
+            .where(AnalystUser.id == new_analyst_id)
+            .where(AnalystUser.is_active.is_(True))
+            .where(AnalystUser.status == "active")
+            .where(UserRole.role_name.in_(("ANALYST", "ADMIN")))
+        )
+        if tenant_id:
+            target_stmt = (
+                target_stmt
+                .where(OrganizationMembership.tenant_id == tenant_id)
+                .where(OrganizationMembership.is_active.is_(True))
+                .where(OrganizationMembership.status == "active")
+                .where(UserRole.tenant_id == tenant_id)
+            )
+        target_exists = (await db.execute(target_stmt.limit(1))).scalar_one_or_none()
+        if target_exists is None:
+            return None
+
+        stmt = (
+            select(ConversationAssignment)
+            .where(ConversationAssignment.id == assignment_id)
+            .where(ConversationAssignment.status.in_(("pending", "in_progress")))
+        )
         if tenant_id:
             stmt = stmt.where(ConversationAssignment.tenant_id == tenant_id)
         result = await db.execute(stmt)

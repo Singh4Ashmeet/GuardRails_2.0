@@ -37,7 +37,10 @@ class RedisManager:
 
     def __init__(self, redis_dsn: str, *, local_environment: bool | None = None) -> None:
         self.redis_dsn = redis_dsn
-        self._local_environment = settings.is_local_env if local_environment is None else local_environment
+        # A default manager follows the live application environment (some
+        # startup/test paths change settings after construction). Explicit
+        # injection remains authoritative for isolated callers and tests.
+        self._local_environment_override = local_environment
         self._lock = Lock()
         self._memory_sessions: dict[str, tuple[float, dict[str, Any]]] = {}
         self._memory_rate_limits: dict[str, tuple[int, int]] = {}
@@ -56,6 +59,14 @@ class RedisManager:
                 )
             except Exception:
                 self._client = None
+
+    @property
+    def _local_environment(self) -> bool:
+        return (
+            settings.is_local_env
+            if self._local_environment_override is None
+            else self._local_environment_override
+        )
 
     @property
     def is_redis_available(self) -> bool:
@@ -128,7 +139,7 @@ class RedisManager:
                 log_event(logger, logging.ERROR, "redis_session_create_failed", error=type(exc).__name__)
                 raise SessionStoreUnavailableError("Session store unavailable.") from exc
 
-        if not settings.is_local_env:
+        if not self._local_environment:
             raise SessionStoreUnavailableError("Session store unavailable.")
 
         with self._lock:
@@ -159,7 +170,7 @@ class RedisManager:
                 log_event(logger, logging.ERROR, "redis_session_validate_failed", error=type(exc).__name__)
                 raise SessionStoreUnavailableError("Session store unavailable.") from exc
 
-        if not settings.is_local_env:
+        if not self._local_environment:
             raise SessionStoreUnavailableError("Session store unavailable.")
 
         with self._lock:
@@ -203,7 +214,7 @@ class RedisManager:
                 log_event(logger, logging.ERROR, "redis_session_revoke_failed", error=type(exc).__name__)
                 raise SessionStoreUnavailableError("Session store unavailable.") from exc
 
-        if not settings.is_local_env:
+        if not self._local_environment:
             raise SessionStoreUnavailableError("Session store unavailable.")
 
         with self._lock:
@@ -232,7 +243,7 @@ class RedisManager:
                 )
                 raise SessionStoreUnavailableError("Session store unavailable.") from exc
 
-        if not settings.is_local_env:
+        if not self._local_environment:
             raise SessionStoreUnavailableError("Session store unavailable.")
 
         with self._lock:
@@ -271,7 +282,7 @@ class RedisManager:
                 log_event(logger, logging.ERROR, "redis_user_sessions_revoke_failed", error=type(exc).__name__)
                 raise SessionStoreUnavailableError("Session store unavailable.") from exc
 
-        if not settings.is_local_env:
+        if not self._local_environment:
             raise SessionStoreUnavailableError("Session store unavailable.")
 
         with self._lock:
@@ -380,6 +391,9 @@ class RedisManager:
             except Exception as exc:
                 log_event(logger, logging.WARNING, "redis_siem_enqueue_failed", error=type(exc).__name__)
 
+        if not self._local_environment:
+            raise SessionStoreUnavailableError("Redis SIEM queue unavailable.")
+
         with self._lock:
             if effective_tenant:
                 queue = self._memory_siem_queues.setdefault(
@@ -409,6 +423,9 @@ class RedisManager:
             except Exception as exc:
                 log_event(logger, logging.WARNING, "redis_siem_drain_failed", error=type(exc).__name__)
 
+        if not self._local_environment:
+            raise SessionStoreUnavailableError("Redis SIEM queue unavailable.")
+
         with self._lock:
             events: list[dict[str, Any]] = []
             target_queue = (
@@ -430,6 +447,9 @@ class RedisManager:
             except Exception as exc:
                 log_event(logger, logging.WARNING, "redis_set_json_failed", error=type(exc).__name__)
 
+        if not self._local_environment:
+            raise SessionStoreUnavailableError("Redis key-value store unavailable.")
+
         with self._lock:
             self._cleanup_memory()
             self._memory_kv[key] = (time.time() + ttl_seconds, value)
@@ -441,6 +461,9 @@ class RedisManager:
                 return json.loads(value) if value else None
             except Exception as exc:
                 log_event(logger, logging.WARNING, "redis_get_json_failed", error=type(exc).__name__)
+
+        if not self._local_environment:
+            raise SessionStoreUnavailableError("Redis key-value store unavailable.")
 
         with self._lock:
             self._cleanup_memory()

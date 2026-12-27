@@ -95,3 +95,15 @@ class HealthStatus:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorizationDecision:
+    """Normalized authorization result returned by the local PDP boundary."""
+
+    action: str
+    allowed: bool
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)

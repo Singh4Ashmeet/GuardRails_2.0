@@ -1,7 +1,7 @@
 # GuardAxis — Technical Requirements Document (TRD)
 
 **Version:** 1.0.2  
-**Status:** Architecture Review Remediated (Ready for Phase 1.2; ADRs Remain Proposed)  
+**Status:** Architecture Review Remediated (current implementation is partial; ADRs remain implementation-in-progress)
 **Author:** Ashmeet Singh  
 **Product:** GuardAxis — Security and Resilience Infrastructure for AI Applications  
 **Copyright:** Copyright (c) 2026 Ashmeet Singh. All rights reserved.  
@@ -55,7 +55,7 @@ Verified directly against `D:\GuardAxis` (not assumed from docs):
 | **Config & Migrations** | `config/settings.py` (`pydantic-settings`, fail-closed defaults), `config/rules.yaml`, `config/signals.yaml`, `alembic.ini`, `backend/migrations/env.py`, revisions `0001_baseline_schema` → `0002_phase1_1_auth_hardening` | No `.gitignore` at repo root; `backend/db/database.py` creates async engine at import time; `compliance_exporter` instantiates `SecurityEnvelope` at module import time |
 | **Auth & Identity** | `backend/security/passwords.py` (Argon2id via `pwdlib[argon2]`), `backend/security/provisioning.py` (CLI admin provisioning), `backend/routers/auth.py` (mandatory password login, no auto-bootstrap), `backend/middleware/auth.py` & `rbac.py` (human `session` vs. machine `api_key` separation, conflicting credential rejection), `backend/security/auth.py` (`hmac.compare_digest` API-key check) | Single-tenant only (`AnalystUser`, `UserRole`); no OIDC/SAML/JWKS federation; no ABAC/ReBAC; `AnalystSession` SQL table unused |
 | **Sessions & Admin** | `backend/services/redis_manager.py` (SHA-256-hashed session tokens, absolute expiry, fail-closed `SessionStoreUnavailableError` → HTTP 503), `backend/routers/admin.py` (canonical role allowlist `ADMIN`/`ANALYST`/`AUDITOR`, transactional role replacement, password-reset session revocation, `pg_advisory_xact_lock` on PostgreSQL / process-local `asyncio.Lock` on SQLite) | SQLite multi-worker deployment not blocked at startup; `PUT /admin/rules` only checks `isinstance(parsed, dict)` without rule schema validation |
-| **Detection Pipeline** | `backend/routers/analyze.py`, `backend/pipeline/` (`Preprocessor`, `SignalExtractor`, `PolicyEngine`, `ConversationAnalyzer`, `LLMClassifier` via Ollama, `DecisionAggregator`, `RiskTaxonomy`, `OutputGuardrails`, `FeedbackLoopPlanner`) | No standalone Python SDK or HTTP proxy; no tool-call inspection; `PolicyEngine` / `SignalExtractor` silently return empty lists on `FileNotFoundError` |
+| **Detection Pipeline** | `backend/routers/analyze.py`, `backend/pipeline/`, `guardaxis/`, and the first Rust/PyO3/proxy slice | Rust core, native SDK, and loopback proxy now exist locally; remote proxy transport, full policy distribution, and evidence WAL remain incomplete |
 | **Resilience & Audit** | `backend/services/circuit_breaker.py` (LLM circuit breaker), `backend/db/audit.py` (`AuditLog` hash chain), `backend/services/compliance_export.py` (PDF + AES-256-GCM sealed export), `backend/services/siem_forwarder.py` (Splunk HEC / Syslog) | `_compute_content_hash` in `backend/db/audit.py` hashes only `prev_hash + audit_id + verdict + score` (no canonical full-record hash or signed checkpoints); no Failure Policy Registry; no durable WAL/DLQ |
 | **Frontend** | `frontend/` (React 18, Redux Toolkit, Tailwind CSS, Recharts, Vite) with hardcoded demo credentials removed (`App.jsx`, `services/api.js`) | `frontend/node_modules` not installed locally; `vite build` unverified in workspace |
 

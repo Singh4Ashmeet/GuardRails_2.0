@@ -136,6 +136,8 @@ jobs:
           GUARDAXIS_OPENBAO_CA_CERT: infra/openbao/tls/ca.crt
           REDIS_DSN: redis://127.0.0.1:6379/15
         run: |
+          export DATABASE_URL="$GUARDAXIS_TEST_PG_APP_DSN"
+          export MIGRATION_DATABASE_URL="$GUARDAXIS_TEST_PG_MIGRATOR_DSN"
           mkdir -p artifacts
           pytest \
             backend/tests/test_phase_q2_control_plane_audit.py \
@@ -149,6 +151,7 @@ jobs:
             backend/tests/test_phase_q2_export_manifest_registration.py \
             backend/tests/test_phase_q2_tenant_compliance_export.py \
             backend/tests/test_phase2_failure_policy_registry.py \
+            backend/tests/test_h27_http_integration.py \
             backend/tests/test_phase2_readiness.py \
             backend/tests/test_phase2_increment4_rate_limiting.py \
             backend/tests/test_phase2_increment5_backpressure.py \
@@ -265,6 +268,58 @@ jobs:
       - name: Build production bundle
         run: npm run build
 
+  rust-core:
+    name: Rust Core Format, Tests & Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install stable Rust verification components
+        run: |
+          rustup set profile minimal
+          rustup toolchain install stable --profile minimal
+          rustup component add rustfmt clippy --toolchain stable
+          rustup default stable
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Run Rust Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  native-core:
+    name: PyO3 Wheel & Conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+
+      - name: Install maturin
+        run: python -m pip install maturin==1.15.0
+
+      - name: Build native wheel
+        run: maturin build --manifest-path rust/guardaxis-python/Cargo.toml --release --out dist
+
+      - name: Install native wheel
+        run: python -m pip install dist/*.whl
+
+      - name: Execute v1 conformance vectors
+        run: python scripts/run_conformance.py
+
   security-hygiene:
     name: Secret & Hygiene Scan
     runs-on: ubuntu-latest
@@ -324,6 +379,8 @@ jobs:
       - postgres-integration
       - migration-validation
       - frontend
+      - rust-core
+      - native-core
       - security-hygiene
     if: >-
       github.event_name == 'push' &&

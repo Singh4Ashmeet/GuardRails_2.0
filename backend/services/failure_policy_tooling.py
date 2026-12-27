@@ -24,27 +24,49 @@ from backend.services.failure_policy_registry import (
     RecoveryResult,
     _KEY_ID_RE,
     _decode_public_key,
+    TrustedPolicyKey,
     canonical_failure_policy_payload,
 )
 
 
-def parse_trusted_keys_env(raw: str) -> dict[str, bytes]:
-    """Parse ``key_id=base64url_32byte_pubkey,...`` into a key mapping."""
-    trusted: dict[str, bytes] = {}
+def parse_trusted_keys_env(raw: str) -> dict[str, bytes | TrustedPolicyKey]:
+    """Parse public trust entries, optionally with explicit validity windows.
+
+    The established ``key_id=base64url_32byte_pubkey`` form remains unchanged.
+    A configuration adapter may append ``;not_before=<RFC3339>`` and/or
+    ``;expires_at=<RFC3339>`` to bound a trust entry without ever carrying a
+    private key.
+    """
+    trusted: dict[str, bytes | TrustedPolicyKey] = {}
     for entry in raw.split(","):
         item = entry.strip()
         if not item:
             continue
         key_id, sep, encoded = item.partition("=")
         clean_id = key_id.strip()
-        clean_encoded = encoded.strip()
+        clean_encoded, *metadata_parts = encoded.strip().split(";")
         if not sep or not clean_id or not clean_encoded:
             raise FailurePolicyError("invalid_trusted_keys_format")
         if not _KEY_ID_RE.fullmatch(clean_id):
             raise FailurePolicyError("invalid_key_id")
         if clean_id in trusted:
             raise FailurePolicyError("duplicate_key_id")
-        trusted[clean_id] = _decode_public_key(clean_encoded)
+        public_key = _decode_public_key(clean_encoded)
+        metadata: dict[str, datetime] = {}
+        for metadata_part in metadata_parts:
+            name, metadata_separator, value = metadata_part.partition("=")
+            if not metadata_separator or name not in {"not_before", "expires_at"} or not value:
+                raise FailurePolicyError("invalid_trusted_keys_format")
+            try:
+                parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise FailurePolicyError("invalid_trust_key_window") from exc
+            if parsed.tzinfo is None:
+                raise FailurePolicyError("invalid_trust_key_window")
+            metadata[name] = parsed.astimezone(timezone.utc)
+        trusted[clean_id] = (
+            TrustedPolicyKey(public_key, **metadata) if metadata else public_key
+        )
     return trusted
 
 
@@ -103,11 +125,22 @@ def build_and_sign_policy_bundle(
     expires_in_days: int = 90,
     bundle_id: str | None = None,
     rules: Mapping[str, Mapping[str, Any]] | None = None,
+    tenant_id: str | None = None,
+    application_id: str | None = None,
     now: datetime | None = None,
 ) -> bytes:
     """Create, canonicalize, digest, and Ed25519-sign a FailurePolicyBundle."""
     if not _KEY_ID_RE.fullmatch(key_id):
         raise FailurePolicyError("invalid_key_id")
+    if (tenant_id is None) != (application_id is None):
+        raise FailurePolicyError("invalid_scope")
+    if tenant_id is not None and (
+        not isinstance(tenant_id, str)
+        or not isinstance(application_id, str)
+        or not 1 <= len(tenant_id) <= 128
+        or not 1 <= len(application_id) <= 128
+    ):
+        raise FailurePolicyError("invalid_scope")
     if isinstance(version, bool) or not isinstance(version, int) or version < 1:
         raise FailurePolicyError("invalid_version")
 
@@ -136,6 +169,9 @@ def build_and_sign_policy_bundle(
         "signature_alg": "Ed25519",
         "rules": resolved_rules,
     }
+    if tenant_id is not None and application_id is not None:
+        bundle["tenant_id"] = tenant_id
+        bundle["application_id"] = application_id
     payload = canonical_failure_policy_payload(bundle)
     bundle["canonical_sha256"] = hashlib.sha256(payload).hexdigest()
     signature = private_key.sign(payload)

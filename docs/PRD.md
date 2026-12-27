@@ -1,7 +1,7 @@
 # GuardAxis — Product Vision & Product Requirements Document
 
 **Version:** 1.0  
-**Status:** Proposed Product Baseline  
+**Status:** Product baseline with implementation inventory (2026-12-25)
 **Author:** Ashmeet Singh  
 **Copyright:** Copyright (c) 2026 Ashmeet Singh. All rights reserved.
 
@@ -73,14 +73,14 @@ Broad coverage across AI-powered systems, including customer-facing chatbots, Re
 - **Session lifecycle:** Cryptographically random session tokens stored as SHA-256 hashes, with enforced expiration, sliding refresh bounded by absolute TTL, explicit logout revocation, and automatic invalidation on password reset or account deactivation.
 - **API-key security:** Constant-time comparison (`hmac.compare_digest`), key rotation support, and zero secret logging.
 - **RBAC & permission-based authorization:** Canonical human roles (`ADMIN`, `ANALYST`, `AUDITOR`) mapped to explicit permissions, plus object-level ownership checks (e.g., analyst assignment access).
-- **Tenant isolation:** Server-side `Organization` and `Application` scoping enforced at query and authorization boundaries (planned for multi-tenant expansion).
+- **Tenant isolation:** Server-side `Organization` and `Application` scoping is enforced at query and authorization boundaries; application lifecycle APIs are now available for the tenant-scoped workflow.
 - **Credential rotation, revocation & admin audit trails:** Protected last-active-administrator invariants and audit events for user creation, role changes, password resets, and deactivations.
 
 ### B. AI Threat Detection
 - **Deterministic detection:** Regex, keyword, and structural rules (`PolicyEngine`) evaluated deterministically before or alongside probabilistic models.
 - **Prompt injection & suspicious input patterns:** Detection of instruction overrides, roleplay disguises, obfuscation, and policy probing.
 - **Sensitive information exposure detection:** PII/credential tokenization and combination detection (`CARD`, `PHONE`, `EMAIL`, `ACCOUNT`, `AADHAAR`).
-- **Tool misuse detection:** Pre-execution inspection of AI agent tool/function names, arguments, and privilege boundaries (planned in Middleware SDK).
+- **Tool misuse detection:** Pre-execution inspection of AI agent tool/function names, arguments, and privilege boundaries exists in the Python SDK and the first Rust core slice; broader policy coverage remains in progress.
 - **Behavioral anomaly & multi-turn detection:** Cross-turn sequential extraction and risk progression scoring (`ConversationAnalyzer`).
 - **ML-based & LLM-assisted analysis:** Optional LLM classification with circuit breaking and deterministic fallback. **LLM-assisted detection is advisory only and is never an authorization authority.**
 - **Risk scoring, explanations & evaluation:** Composite scoring with human-readable signal/rule explanations and false-positive/false-negative tracking via analyst feedback.
@@ -167,7 +167,7 @@ Core conceptual entities (with server-side tenant isolation across `Organization
 
 ## 9. Middleware and Platform APIs (Conceptual SDK Workflow)
 
-> **Note:** The Python SDK interface below is **conceptual and planned**; it is not yet implemented as a standalone package.
+> **Note:** The Python SDK interface below is implemented in `guardaxis/` with a Python-authoritative evaluator. The optional PyO3 path remains available for low-level Rust conformance and signed policy verification, but native availability cannot change public input, output, or tool enforcement decisions. Full native semantic parity remains a separate future implementation effort.
 
 ```python
 # Conceptual illustrative workflow (not yet implemented)

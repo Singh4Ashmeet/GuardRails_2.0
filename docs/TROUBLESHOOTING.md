@@ -8,7 +8,10 @@ Check Redis:
 docker compose logs redis
 ```
 
-GuardAxis falls back to in-memory sessions and SIEM buffering if Redis is unavailable.
+In local development only, GuardAxis may use bounded in-memory state for sessions,
+rate limits, round-robin assignment cursors, and the legacy SIEM compatibility
+queue. Non-local environments fail closed with HTTP 503 and never substitute
+process memory for Redis-backed security or queue state.
 
 ## LLM Circuit Breaker Open
 

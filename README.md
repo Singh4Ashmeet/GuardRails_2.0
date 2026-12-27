@@ -21,6 +21,8 @@ GuardAxis separates **local deterministic enforcement** from **centralized secur
 - **Tamper-Evident Audit & Compliance Exports:** Hash-chained `audit_log` and `audit_events` records, PDF audit reports (`reportlab`), and AES-256-GCM sealed conversation evidence artifacts (`SecurityEnvelope`).
 - **Operator Triage & Observability:** Assignment queue, live SSE alert stream (`/alerts/stream`), Splunk HEC / Syslog forwarding (`SIEMForwarder`), and JSON/Prometheus metrics.
 - **Embedded Middleware:** The `guardaxis` Python package performs local input/output inspection, tool-call inspection and authorization, bounded redacted event buffering, and offline health checks. Events can be delivered to the authenticated `/events` endpoint and stored in the tenant audit chain.
+- **Shared deterministic core:** `rust/guardaxis-core` owns the first Rust enforcement slice; `rust/guardaxis-python` exposes it through PyO3/maturin, and `rust/guardaxis-proxy` provides an authenticated loopback transport over the same core.
+- **Product surfaces:** Public product/trust routes, an authenticated `/developer` workspace backed by application APIs, and the existing security operations console share one visual system.
 - **Interactive Demo Bot:** Visit `/demo` to run messages through the real middleware and see input, tool, and output decisions in one trace. The demo uses no real account data or external tools.
 
 ---
@@ -59,12 +61,14 @@ flowchart LR
 ### Current backend completion
 - **Middleware vertical slice:** The `guardaxis` package now provides local `inspect_input`, `inspect_output`, `inspect_tool_call`, `authorize_action`, `emit_event`, `emit_event_async`, `flush_events`, and `health` operations. See [docs/SDK.md](docs/SDK.md).
 - **Platform event ingestion:** Authenticated SDK events are persisted through `POST /events` in the tenant-scoped hash-chained audit event ledger.
+- **Application lifecycle:** Tenant-scoped application listing, registration, suspension, one-time credential reveal, and credential revocation are available under `/applications` and `/api/applications`.
+- **Native enforcement slice:** Rust core tests, PyO3 compatibility, v1 conformance vectors, and a local authenticated proxy smoke test pass on Windows. The proxy remains loopback-only and the native path is explicit in SDK health.
 
 ### In Progress / Planned (See [docs/PRD.md](docs/PRD.md))
-- **Phase 1.2+:** Granular endpoint-by-endpoint RBAC audit, multi-tenant `Organization` / `Application` isolation, and rules YAML schema validation on admin updates.
+- Application lifecycle APIs and tenant scoping are implemented; broader endpoint review, policy distribution, and evidence durability remain in progress.
 - **Phase 2–3:** Failure Policy Registry, durable dead-letter event queues, and the standalone **GuardAxis Python Middleware SDK** (the SDK and event-ingest slice are implemented; see [docs/SDK.md](docs/SDK.md)).
-- **Phase 4–7:** Expanded tool mediation, public marketing website, and production readiness hardening.
-- **Technical Requirements Document (TRD):** Forthcoming (not yet available).
+- **Remaining milestones:** Remote proxy transport, policy distribution, evidence WAL/checkpoints, frontend browser coverage, multi-platform wheels, and legal review. See the implementation inventory for the verified status.
+- The current technical status is tracked in [docs/IMPLEMENTATION_INVENTORY.json](docs/IMPLEMENTATION_INVENTORY.json) and [docs/IMPLEMENTATION_LEDGER.md](docs/IMPLEMENTATION_LEDGER.md).
 
 ---
 

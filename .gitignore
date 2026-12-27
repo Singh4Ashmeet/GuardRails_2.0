@@ -16,6 +16,15 @@ venv*/
 frontend/node_modules/
 frontend/dist/
 
+# Local release/test output and signing material
+artifacts/
+secrets/
+*.key
+backend-junit*.xml
+
+# Rust build output
+rust/target/
+
 # OS / IDE
 .DS_Store
 Thumbs.db
