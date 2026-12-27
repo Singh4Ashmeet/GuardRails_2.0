@@ -12,11 +12,11 @@ commits, pushes, or deployments.
 The reviewed hardening release was pushed to GitHub and deployed through the
 existing Render web service. The final live deployment is:
 
-- Git commit: `fa7105bfa16525983412dc52414ab74bbfe7b218`
-- Render deployment: `dep-dcog6mi9lscs73csaptg`
+- Git commit: `e98eaca7bf62676de848f359e5427fe38bd3d482`
+- Render deployment: `dep-dcog8qq9lscs73csdoog`
 - Deployment status: `live`
-- Deployment window: `2026-12-27T12:23:54Z` to `2026-12-27T12:25:22Z`
-- Health-reported commit: `fa7105bfa16525983412dc52414ab74bbfe7b218`
+- Deployment window: `2026-12-27T12:28:27Z` to `2026-12-27T12:29:55Z`
+- Health-reported commit: `e98eaca7bf62676de848f359e5427fe38bd3d482`
 - Frontend assets: `index-CYIZ84B_.js`, `index-BBCCOs15.css`,
   `AdminPanel-BC4-D7ub.js`, `ComplianceExport-DQ8xsSWV.js`,
   `MetricsDashboard-CKa5cG9Y.js`

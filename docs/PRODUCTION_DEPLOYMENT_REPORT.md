@@ -66,8 +66,8 @@ GitHub and Render:
 - Release commit: `988bb1e` (`Release GuardAxis production hardening`).
 - Verifier fix commit: `fa7105b` (`Fix deployment verifier for HTML routes`).
 - Push: `main -> origin/main` succeeded; no force-push was used.
-- Render deployment: `dep-dcog6mi9lscs73csaptg`, status `live`.
-- Deployed SHA: `fa7105bfa16525983412dc52414ab74bbfe7b218`.
+- Render deployment: `dep-dcog8qq9lscs73csdoog`, status `live`.
+- Deployed SHA: `e98eaca7bf62676de848f359e5427fe38bd3d482`.
 
 Public verifier results:
 
