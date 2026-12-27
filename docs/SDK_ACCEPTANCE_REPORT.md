@@ -15,8 +15,9 @@ fabricated.
 ## Deployed baseline
 
 - Production: `https://guardrails-2-0.onrender.com/`
-- Deployed commit: `019abb4cc8629405102cd5ed0454fca3a06625d7`
-- `/health`: HTTP 200, version `0.3.0`, build commit `019abb4`
+- Deployed implementation commit: `019abb4cc8629405102cd5ed0454fca3a06625d7`
+- Current deployed commit: `59f3165e9a48612f6c1b898c33f0788d47e65eb1`
+- `/health`: HTTP 200, version `0.3.0`, build commit `59f3165`
 - `/health/ready`: HTTP 200, status `ready`, recovered policy state
 - `/developer`: HTTP 200 and serves the current fingerprinted frontend bundle
 - GitHub Actions: all release jobs passed, including the gated Render deploy

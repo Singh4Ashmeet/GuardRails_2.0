@@ -1,5 +1,7 @@
 # Production onboarding verification
 
+Current deployed commit: `59f3165e9a48612f6c1b898c33f0788d47e65eb1`
+
 ## Acceptance matrix
 
 | Step | Result | Evidence |
