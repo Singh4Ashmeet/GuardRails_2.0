@@ -143,6 +143,9 @@ py -3.11 -m alembic heads
 - **Troubleshooting Guide:** [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
 - **Demo Script:** [docs/DEMO_SCRIPT.md](docs/DEMO_SCRIPT.md)
 - **Python Middleware SDK:** [docs/SDK.md](docs/SDK.md)
+- **Developer quickstart:** [docs/DEVELOPER_QUICKSTART.md](docs/DEVELOPER_QUICKSTART.md)
+- **SDK guide and API reference:** [docs/SDK_GUIDE.md](docs/SDK_GUIDE.md) · [docs/SDK_API_REFERENCE.md](docs/SDK_API_REFERENCE.md)
+- **Developer workspace:** [docs/DEVELOPER_WORKSPACE.md](docs/DEVELOPER_WORKSPACE.md)
 
 ## OpenBao integration release status
 

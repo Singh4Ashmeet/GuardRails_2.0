@@ -15,6 +15,11 @@ venv*/
 # Frontend
 frontend/node_modules/
 frontend/dist/
+dist/
+dist-native/
+build/
+*.egg-info/
+.sdk-wheel-check/
 
 # Local release/test output and signing material
 artifacts/

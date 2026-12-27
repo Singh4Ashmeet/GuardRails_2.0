@@ -85,6 +85,19 @@ def test_application_lifecycle_uses_one_time_secret_and_scopes_to_tenant(client,
     assert listed.status_code == 200
     assert listed.json()[0]["credential_count"] == 1
 
+    credentials = client.get(f"/applications/{application['id']}/credentials")
+    assert credentials.status_code == 200
+    assert credentials.json()[0]["key_prefix"] == credential_body["key_prefix"]
+    assert "secret" not in credentials.json()[0]
+
+    status_payload = client.get(f"/applications/{application['id']}/developer-status")
+    assert status_payload.status_code == 200
+    assert status_payload.json()["application"]["id"] == application["id"]
+
+    activity = client.get(f"/applications/{application['id']}/activity")
+    assert activity.status_code == 200
+    assert activity.json()["activity"]
+
     revoked = client.delete(
         f"/applications/{application['id']}/credentials/{credential_body['id']}"
     )

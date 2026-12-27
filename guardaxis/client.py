@@ -42,7 +42,7 @@ from .policy import (
     validate_tool_arguments,
 )
 
-SDK_VERSION = "0.4.0"
+SDK_VERSION = "0.5.0"
 _ACTION_BY_VERDICT = {"PASS": "ALLOW", "ESCALATE": "REQUIRE_REVIEW", "BLOCK": "BLOCK"}
 _PRIVILEGED_ACTIONS = frozenset({"admin", "delete", "execute", "transfer", "write"})
 _ALLOWED_ACTIONS = frozenset({"read", "write", "delete", "execute", "transfer", "admin"})

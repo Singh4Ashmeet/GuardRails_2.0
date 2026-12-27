@@ -1,0 +1,2 @@
+# Install the wheel built from this repository before running app.py.
+# python -m pip install ../../dist/guardaxis-0.5.0-py3-none-any.whl

@@ -4,17 +4,55 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "guardaxis"
-version = "0.4.0"
-description = "GuardAxis local AI security middleware"
+version = "0.5.0"
+description = "GuardAxis AI security middleware and platform client"
 readme = "docs/SDK.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
+authors = [{ name = "GuardAxis" }]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: Other/Proprietary License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+]
 dependencies = [
   "httpx>=0.27,<1",
 ]
 
+[project.optional-dependencies]
+embedded = [
+  "fastapi>=0.111,<1",
+  "pydantic>=2.7,<3",
+  "pydantic-settings>=2.2,<3",
+  "sqlalchemy>=2.0,<3",
+  "aiosqlite>=0.22,<1",
+  "alembic>=1.13,<2",
+  "langdetect>=1.0,<2",
+  "python-dotenv>=1,<2",
+  "pyyaml>=6,<7",
+  "redis>=5,<6",
+  "reportlab>=4.2,<5",
+  "prometheus-client>=0.20,<1",
+  "cryptography>=42,<47",
+  "pwdlib[argon2]>=0.4,<1",
+  "regex>=2026.5,<2027",
+]
+dev = [
+  "build>=1.2,<2",
+  "pytest>=8.2,<9",
+  "pytest-asyncio>=0.24,<1",
+]
+
 [tool.setuptools.packages.find]
 include = ["guardaxis*", "backend*", "config*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "strict"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.setuptools.package-data]
 config = ["*.yaml"]

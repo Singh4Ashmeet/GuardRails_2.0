@@ -12,10 +12,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.db.audit_events import append_tenant_audit_event
 from backend.db.database import get_tenant_db
-from backend.db.models import Application, ApplicationApiKey
+from backend.db.models import Application, ApplicationApiKey, AuditEvent, AuditLog
 from backend.middleware.auth import require_operator_identity
 from backend.middleware.rbac import RoleContext
 from backend.security.auth import hash_api_key
+from backend.services.policy_runtime import policy_runtime
 
 router = APIRouter(prefix="/applications", tags=["applications"])
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$|^[a-z0-9]{1,2}$")
@@ -155,21 +156,146 @@ async def create_application(
     return _serialize_application(application)
 
 
+async def _load_application(application_id: str, tenant_id: str | None, db: AsyncSession) -> Application:
+    application = (
+        await db.execute(
+            select(Application)
+            .where(Application.id == application_id)
+            .where(Application.tenant_id == tenant_id)
+        )
+    ).scalar_one_or_none()
+    if application is None:
+        raise HTTPException(status_code=404, detail="Application not found.")
+    return application
+
+
+@router.get("/{application_id}/developer-status")
+async def get_developer_status(
+    application_id: str,
+    actor: RoleContext = Depends(require_operator_identity),
+    db: AsyncSession = Depends(get_tenant_db),
+) -> dict[str, object]:
+    """Return application-scoped onboarding status without exposing secrets."""
+    application = await _load_application(application_id, actor.tenant_id, db)
+    snapshot = policy_runtime.snapshot()
+    return {
+        "application": _serialize_application(application),
+        "enforcement": {
+            "status": "active" if snapshot.enforcement_available else "degraded",
+            "available": snapshot.enforcement_available,
+            "policy_version": snapshot.version,
+            "policy_digest": snapshot.digest,
+            "generation": snapshot.generation,
+        },
+        "credential_contract": "secrets are shown once at creation and never returned again",
+    }
+
+
+@router.get("/{application_id}/activity")
+async def get_application_activity(
+    application_id: str,
+    actor: RoleContext = Depends(require_operator_identity),
+    db: AsyncSession = Depends(get_tenant_db),
+) -> dict[str, object]:
+    """Return bounded, tenant/application-scoped inspection and audit activity."""
+    application = await _load_application(application_id, actor.tenant_id, db)
+    audit_rows = list(
+        (
+            await db.execute(
+                select(AuditLog)
+                .where(AuditLog.tenant_id == actor.tenant_id)
+                .where(AuditLog.application_id == application.id)
+                .order_by(AuditLog.created_at.desc())
+                .limit(50)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    event_rows = list(
+        (
+            await db.execute(
+                select(AuditEvent)
+                .where(AuditEvent.tenant_id == actor.tenant_id)
+                .order_by(AuditEvent.created_at.desc())
+                .limit(100)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    activity: list[dict[str, object]] = [
+        {
+            "kind": "inspection",
+            "id": row.audit_id,
+            "event_type": "inspection",
+            "decision": row.verdict,
+            "score": row.score,
+            "evidence_status": "durable",
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        }
+        for row in audit_rows
+    ]
+    for row in event_rows:
+        details = row.details if isinstance(row.details, dict) else {}
+        if details.get("application_id") != application.id:
+            continue
+        activity.append(
+            {
+                "kind": "event",
+                "id": row.id,
+                "event_type": row.event_type,
+                "decision": None,
+                "score": None,
+                "evidence_status": "durable",
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+            }
+        )
+    activity.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+    return {"application": _serialize_application(application), "activity": activity[:50]}
+
+
+@router.get("/{application_id}/credentials")
+async def list_application_credentials(
+    application_id: str,
+    actor: RoleContext = Depends(require_operator_identity),
+    db: AsyncSession = Depends(get_tenant_db),
+) -> list[dict[str, object]]:
+    """List credential metadata only; stored secrets are never returned."""
+    application = await _load_application(application_id, actor.tenant_id, db)
+    rows = list(
+        (
+            await db.execute(
+                select(ApplicationApiKey)
+                .where(ApplicationApiKey.tenant_id == actor.tenant_id)
+                .where(ApplicationApiKey.application_id == application.id)
+                .order_by(ApplicationApiKey.created_at.desc())
+                .limit(100)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "id": row.id,
+            "name": row.name,
+            "key_prefix": row.key_prefix,
+            "is_active": row.is_active,
+            "expires_at": row.expires_at.isoformat() if row.expires_at else None,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        }
+        for row in rows
+    ]
+
+
 @router.get("/{application_id}")
 async def get_application(
     application_id: str,
     actor: RoleContext = Depends(require_operator_identity),
     db: AsyncSession = Depends(get_tenant_db),
 ) -> dict[str, object]:
-    application = (
-        await db.execute(
-            select(Application)
-            .where(Application.id == application_id)
-            .where(Application.tenant_id == actor.tenant_id)
-        )
-    ).scalar_one_or_none()
-    if application is None:
-        raise HTTPException(status_code=404, detail="Application not found.")
+    application = await _load_application(application_id, actor.tenant_id, db)
     count = (
         await db.execute(
             select(func.count(ApplicationApiKey.id))
@@ -188,15 +314,7 @@ async def update_application(
     actor: RoleContext = Depends(require_application_admin),
     db: AsyncSession = Depends(get_tenant_db),
 ) -> dict[str, object]:
-    application = (
-        await db.execute(
-            select(Application)
-            .where(Application.id == application_id)
-            .where(Application.tenant_id == actor.tenant_id)
-        )
-    ).scalar_one_or_none()
-    if application is None:
-        raise HTTPException(status_code=404, detail="Application not found.")
+    application = await _load_application(application_id, actor.tenant_id, db)
     if payload.name is not None:
         application.name = payload.name
     if payload.status is not None:
@@ -213,15 +331,7 @@ async def create_application_credential(
     actor: RoleContext = Depends(require_application_admin),
     db: AsyncSession = Depends(get_tenant_db),
 ) -> dict[str, object]:
-    application = (
-        await db.execute(
-            select(Application)
-            .where(Application.id == application_id)
-            .where(Application.tenant_id == actor.tenant_id)
-        )
-    ).scalar_one_or_none()
-    if application is None:
-        raise HTTPException(status_code=404, detail="Application not found.")
+    application = await _load_application(application_id, actor.tenant_id, db)
     if application.status != "active":
         raise HTTPException(status_code=409, detail="Credentials cannot be created for a suspended application.")
     duplicate = (

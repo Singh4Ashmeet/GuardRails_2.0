@@ -107,3 +107,51 @@ class AuthorizationDecision:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class InspectionResult:
+    """Typed result returned by the remote GuardAxis inspection API."""
+
+    decision: str
+    verdict: str
+    allowed: bool
+    score: float
+    confidence: float
+    reason: str
+    audit_id: str
+    request_id: str
+    policy_version: str = ""
+    policy_digest: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def blocked(self) -> bool:
+        return not self.allowed
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class PolicySyncResult:
+    """Safe metadata returned after fetching a signed policy bundle."""
+
+    bundle_id: str
+    failure_policy_version: int | None
+    bundle_digest: str
+    source: str
+    verified: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteHealth:
+    """Public platform liveness information."""
+
+    status: str
+    version: str
+    build_commit: str = ""
+
+    @property
+    def ready(self) -> bool:
+        return self.status == "ok"

@@ -1,5 +1,10 @@
 # GuardAxis Python middleware
 
+For a new application that needs to call the deployed platform, start with
+[DEVELOPER_QUICKSTART.md](DEVELOPER_QUICKSTART.md) and use
+`GuardAxisClient` from [SDK_GUIDE.md](SDK_GUIDE.md). This document describes
+the embedded local middleware API and its signed-policy contract.
+
 ## Packaging and native core
 
 The repository includes a reproducible `pyproject.toml` for the Python package and a separate maturin project at `rust/guardaxis-python` for the native `guardaxis_native` wheel. The Python evaluator is the authoritative SDK enforcement path: it owns input, output, and tool semantics whether or not the optional PyO3 wheel is installed. The native module remains available for signed failure-policy verification and local health reporting; its smaller baseline inspector is not allowed to replace or bypass the Python evaluator. When the native module is unavailable, `health().checks["native_core"] == "fallback"` remains explicit.
