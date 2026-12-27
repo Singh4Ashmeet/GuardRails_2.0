@@ -146,6 +146,7 @@ py -3.11 -m alembic heads
 - **Developer quickstart:** [docs/DEVELOPER_QUICKSTART.md](docs/DEVELOPER_QUICKSTART.md)
 - **SDK guide and API reference:** [docs/SDK_GUIDE.md](docs/SDK_GUIDE.md) · [docs/SDK_API_REFERENCE.md](docs/SDK_API_REFERENCE.md)
 - **Developer workspace:** [docs/DEVELOPER_WORKSPACE.md](docs/DEVELOPER_WORKSPACE.md)
+- **SDK acceptance:** [docs/SDK_ACCEPTANCE_REPORT.md](docs/SDK_ACCEPTANCE_REPORT.md) · [production onboarding verification](docs/PRODUCTION_ONBOARDING_VERIFICATION.md)
 
 ## OpenBao integration release status
 
