@@ -11,7 +11,12 @@ from urllib.request import Request, urlopen
 def _get(base_url: str, path: str, timeout: float) -> tuple[int, object]:
     request = Request(f"{base_url.rstrip('/')}{path}", headers={"Accept": "application/json"})
     with urlopen(request, timeout=timeout) as response:  # noqa: S310 - explicit operator URL
-        return response.status, json.loads(response.read().decode("utf-8"))
+        body = response.read().decode("utf-8")
+        try:
+            payload: object = json.loads(body)
+        except json.JSONDecodeError:
+            payload = body
+        return response.status, payload
 
 
 def main() -> int:
